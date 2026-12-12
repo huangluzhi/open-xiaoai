@@ -1,0 +1,10 @@
+#!/bin/sh /etc/rc.common
+# Launch the local voice-command handler after the stock voice service.
+START=99
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /bin/sh /usr/share/lx06-live/voice-session.sh
+    procd_close_instance
+}

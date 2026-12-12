@@ -1,0 +1,10 @@
+silent
+show-error
+fail
+no-buffer
+http1.1
+connect-timeout = 5
+noproxy = "*"
+cacert = "/usr/share/lx06-live/ca.pem"
+cert = "/usr/share/lx06-live/speaker.pem"
+key = "/usr/share/lx06-live/speaker.key"
