@@ -31,7 +31,9 @@ APP_FILE = ROOT / "build" / f"LX06-1.94.41-voice-{APP_DIGEST[:12]}.squashfs"
 STANDBY_DIGEST = PINS.get("standby_image_sha256", "")
 STANDBY_FILE = ROOT / "build" / f"LX06-1.94.41-voice-{STANDBY_DIGEST[:12]}.squashfs"
 STANDBY_CHANGES = {"upgrade-standby", "rollback-standby"}
-MODES = ("install", "restore", "repair", *sorted(STANDBY_CHANGES))
+DEVICE_CHANGES = {"upgrade-device", "rollback-device"}
+PAIRED_CHANGES = STANDBY_CHANGES | DEVICE_CHANGES
+MODES = ("install", "restore", "repair", *sorted(PAIRED_CHANGES))
 PREVIOUS_DIGEST = PINS.get("previous_slot_sha256", "")
 PREVIOUS_SLOTS = {PREVIOUS_DIGEST} if PREVIOUS_DIGEST else set()
 OTHER_DIGEST = "2e88e5fc14370832991850d879dd271b955c9ca2a10848778ea00716af5ac4ad"
@@ -71,6 +73,39 @@ def standby_image(span):
     if digest(image) != STANDBY_DIGEST or len(image) > span:
         raise ValueError("Pinned standby image verification failed")
     return image.ljust(EXTENT, b"\xff")
+
+
+def device_image():
+    pin_file = ROOT / ".local" / "verified-images.json"
+    pins = json.loads(pin_file.read_text(encoding="utf-8-sig")) if pin_file.is_file() else {}
+    pinned = pins.get("device_image_sha256", "") if isinstance(pins, dict) else ""
+    if not isinstance(pinned, str) or len(pinned) != 64 or any(c not in "0123456789abcdef" for c in pinned):
+        raise ValueError("No verified device image pinned in .local/verified-images.json")
+    if pinned in (APP_DIGEST, STANDBY_DIGEST, FACTORY_DIGEST):
+        raise ValueError("The device image needs a separate pin")
+    image_file = ROOT / "build" / f"LX06-1.94.41-voice-{pinned[:12]}.squashfs"
+    image = image_file.read_bytes()
+    if not backup.PAGE <= len(image) <= EXTENT or digest(image) != pinned:
+        raise ValueError("Pinned device image verification failed")
+    used = backup.filesystem_size(image[:backup.PAGE])
+    page_end = (used + backup.PAGE - 1) // backup.PAGE * backup.PAGE
+    if used > len(image) or image[used:page_end].strip(b"\x00\xff") or image[page_end:].strip(b"\xff"):
+        raise ValueError("Unexpected data following the device filesystem")
+    return image
+
+
+def device_transition(span, mode):
+    standby = standby_image(span)
+    image = device_image()
+    occupied = max(span, backup.filesystem_size(image[:backup.PAGE]), len(image.rstrip(b"\xff")))
+    span = (occupied + ERASE_BLOCK - 1) // ERASE_BLOCK * ERASE_BLOCK
+    target = image.ljust(EXTENT, b"\xff")
+    if span > EXTENT or standby[span:].strip(b"\xff") or target[span:].strip(b"\xff"):
+        raise ValueError("Unexpected data past the replacement range")
+    if standby == target:
+        raise ValueError("The verified standby and device slots are identical")
+    source, target = (standby, target) if mode == "upgrade-device" else (target, standby)
+    return source, target, span
 
 
 def check_endpoints(device):
@@ -149,7 +184,10 @@ def install_system1(device, content, mode="install"):
     if mode not in MODES:
         raise ValueError("Unrecognized system1 operation")
     factory, app, span = local_images()
-    if mode == "upgrade-standby":
+    if mode in DEVICE_CHANGES:
+        _, target, span = device_transition(span, mode)
+        allowed = (target[:span],)
+    elif mode == "upgrade-standby":
         allowed = (standby_image(span)[:span],)
     elif mode == "rollback-standby":
         allowed = (app[:span],)
@@ -208,7 +246,9 @@ def verify_and_apply(device, mode):
     if mode not in MODES:
         raise ValueError("Unrecognized system1 operation")
     factory, app, span = local_images()
-    if mode in STANDBY_CHANGES:
+    if mode in DEVICE_CHANGES:
+        source, target, span = device_transition(span, mode)
+    elif mode in STANDBY_CHANGES:
         standby = standby_image(span)
         source, target = (app, standby) if mode == "upgrade-standby" else (standby, app)
     else:
@@ -221,7 +261,7 @@ def verify_and_apply(device, mode):
     if original == target:
         usb.report("Already matches target, no write.")
     else:
-        if mode in STANDBY_CHANGES:
+        if mode in PAIRED_CHANGES:
             if original != source:
                 raise ValueError("system1 does not match the pinned source for this operation. No write.")
             if backup.read_image(device, 1, "system1", EXTENT) != original:
@@ -261,8 +301,18 @@ def verify_and_apply(device, mode):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=MODES)
+    parser.add_argument("--preflight", action="store_true",
+                        help="Verify device upgrade or rollback inputs without opening USB")
     args = parser.parse_args()
     _, _, span = local_images()
+    if args.mode in DEVICE_CHANGES:
+        source, target, span = device_transition(span, args.mode)
+        if args.preflight:
+            print(json.dumps({"mode": args.mode, "source_slot_sha256": digest(source),
+                              "target_slot_sha256": digest(target), "write_bytes": span}))
+            return
+    elif args.preflight:
+        parser.error("--preflight is only available for the device upgrade and rollback")
     if args.mode in STANDBY_CHANGES:
         standby_image(span)
     with usb.device_handle(usb.monitor_path) as monitor:

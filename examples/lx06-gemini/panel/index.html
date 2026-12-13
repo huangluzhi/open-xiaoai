@@ -96,8 +96,14 @@
       </article>
       <article>
         <label class="row"><strong>待机直接唤醒</strong><input type="checkbox" id="standby"></label>
+        <label class="field">待机声音在哪里识别<select id="engine">
+          <option value="pc">电脑识别</option>
+          <option value="auto">音箱优先，必要时切回电脑</option>
+          <option value="device">仅音箱识别</option>
+        </select></label>
         <div class="note" id="firmware"></div>
-        <p>新固件开启后，待机声音会持续分段传至配对电脑，仅用于本地识别，不保存。匹配后才启动目标模式。开关最多约 15 秒生效。</p>
+        <p id="resource"></p>
+        <p>电脑识别会分段接收待机声音，不保存。音箱识别只同步词表和状态，命中后才向电脑发起会话。仅音箱模式不可用时暂停直唤。配置通常在下一次轮询生效。</p>
       </article>
     </div>
   </div>

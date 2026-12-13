@@ -47,12 +47,14 @@ voice_call() {
     curl -q --config "$assets/local.curl" --max-time 100 \
         --dump-header "$work/headers" "$server/audio/out" > "$work/sound" &
     download=$!
-    for second in 1 2 3 4 5; do
+    attempts=0
+    while [ "$attempts" -lt 50 ]; do
         if grep -q '^HTTP/1.1 200 ' "$work/headers" 2>/dev/null; then
             break
         fi
         kill -0 "$download" 2>/dev/null || exit 1
-        sleep 1
+        sleep 0.1
+        attempts=$((attempts + 1))
     done
     grep -q '^HTTP/1.1 200 ' "$work/headers" || exit 1
     aplay -q "$assets/open.wav" || exit 1
@@ -77,6 +79,10 @@ stop_child() {
     fi
 }
 
+if [ -f "$assets/local-wake.sh" ]; then
+    . "$assets/local-wake.sh"
+fi
+
 listen_for_wake() {
     wake_id=$1
     wake_input="$control/wake-input"
@@ -84,16 +90,28 @@ listen_for_wake() {
     wake_reply="$control/wake-reply"
     task=
     mic=
+    detector=
+    kws_health=idle
+    kws_cache="$control/kws"
+    kws_input="$control/kws-input"
+    kws_output="$control/kws-output"
+    kws_response="$control/kws-response"
+    kws_code="$control/kws-code"
     clean_wake() {
         trap - EXIT INT TERM
         stop_child "$task"
+        stop_child "$detector"
         stop_child "$mic"
-        rm -f "$wake_input" "$wake_headers" "$wake_reply"
+        rm -f "$wake_input" "$wake_headers" "$wake_reply" \
+            "$kws_input" "$kws_output" "$kws_response" "$kws_code" "$kws_cache/.beat"
     }
     trap clean_wake EXIT
     trap 'exit 0' INT TERM
     mkfifo "$wake_input" || exit 1
     delay=$wake_interval
+    if [ -f "$assets/local-wake.sh" ]; then
+        delay=0
+    fi
     while :; do
         if [ "$delay" -gt 0 ]; then
             sleep "$delay" &
@@ -102,16 +120,38 @@ listen_for_wake() {
             task=
         fi
         interval_start=$(date +%s)
-        : > "$wake_reply"
-        : > "$wake_headers"
-        curl -q --config "$assets/local.curl" --max-time 5 \
-            --dump-header "$wake_headers" "$server/wake/enabled" > "$wake_reply" 2>/dev/null &
-        task=$!
-        wait "$task"
-        enabled=$?
-        task=
-        if [ "$enabled" -eq 0 ] && grep -q '^HTTP/1.1 200 ' "$wake_headers" \
-            && [ "$(cat "$wake_reply")" = on ]; then
+        wake_pc=no
+        if [ -f "$assets/local-wake.sh" ]; then
+            kws_status "$kws_health"
+            case "$kws_decision" in
+                local-*)
+                    kws_local
+                    if [ -n "$kws_mode" ]; then
+                        printf 'wake-hit %s %s\n' "$wake_id" "$kws_mode" >&3
+                        exit 0
+                    fi ;;
+                pc) wake_pc=yes
+                    case "$kws_health" in
+                        low|failed) ;;
+                        *) kws_health=pc ;;
+                    esac ;;
+                off) case "$kws_health" in low|failed) ;; *) kws_health=idle ;; esac ;;
+            esac
+        else
+            : > "$wake_reply"
+            : > "$wake_headers"
+            curl -q --config "$assets/local.curl" --max-time 5 \
+                --dump-header "$wake_headers" "$server/wake/enabled" > "$wake_reply" 2>/dev/null &
+            task=$!
+            wait "$task"
+            enabled=$?
+            task=
+            if [ "$enabled" -eq 0 ] && grep -q '^HTTP/1.1 200 ' "$wake_headers" \
+                && [ "$(cat "$wake_reply")" = on ]; then
+                wake_pc=yes
+            fi
+        fi
+        if [ "$wake_pc" = yes ]; then
             : > "$wake_reply"
             : > "$wake_headers"
             arecord -q -D noop -t raw -f S32_LE -r 16000 -c 1 -d "$wake_interval" \
@@ -180,6 +220,10 @@ cleanup() {
     stop_child "$boot"
     exec 3>&-
     rm -f "$control/events"
+    kws_cache="$control/kws"
+    if [ -d "$kws_cache" ]; then
+        kws_release_cache
+    fi
     rmdir "$control"
 }
 trap cleanup EXIT

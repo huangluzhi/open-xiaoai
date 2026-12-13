@@ -8,7 +8,7 @@ const modes = {
   agent: ["外部助手", "本机转写后将文字发送到你配置的对话接口或 Webhook，可用 Windows 语音播报。", "M4 4h16v13H9l-5 4ZM8 9h8M8 13h5"],
   gate: ["口令分流", "上升双音后单独说一个已设置的唤醒词，听到短音后再说内容。等待口令时只做本机识别。", "M4 12h4c5 0 4-6 9-6h3m-3-3 3 3-3 3M8 12c5 0 4 6 9 6h3m-3-3 3 3-3 3"]
 };
-const fields = ["timeout", "model", "instruction", "voice", "device"];
+const fields = ["timeout", "model", "instruction", "voice", "device", "engine"];
 const toggles = ["standby", "record", "speak"];
 const wave = get("wave");
 const points = Array(73).fill(0);
@@ -203,13 +203,22 @@ function draw(level) {
 
 function update(state) {
   const mode = state.active;
+  const local = state.device_wake;
+  const onSpeaker = local?.online && local.assigned === "local" && local.state === "local";
   get("duration").textContent = new Date(state.seconds * 1000).toISOString().slice(14, 19);
-  get("activity").textContent = mode ? modes[mode][0] + "中" : state.waking ? "本地监听唤醒词" : "等待会话";
+  get("activity").textContent = mode ? modes[mode][0] + "中" : onSpeaker ? "音箱监听唤醒词" :
+    state.waking ? "电脑监听唤醒词" : "等待会话";
   if (mode === "text" && state.fallback) get("activity").textContent = "本地听写中 · 仅工作台";
   get("contact").textContent = state.last_contact ? "最近连接 " + state.last_contact : "本次启动后尚未连接";
-  get("firmware").textContent = state.poll ? "已收到待机版固件的轮询" : "未检测到待机轮询。原版固件需先通过 USB 升级，单独打开开关不会生效。";
+  const status = local?.online ? (onSpeaker ? "音箱识别中" :
+    local.assigned === "local" ? "音箱准备模型中" : local.assigned === "pc" ? "使用电脑识别" : "音箱待机识别已暂停") :
+    state.poll ? "当前固件仅支持电脑识别" : "等待音箱上报状态";
+  get("firmware").textContent = status + (local?.online && local.problem ? " · " + local.problem : "");
+  get("resource").textContent = local?.online ?
+    "音箱内存 " + Math.round(local.ram / 1024) + " MiB，当前可用 " + Math.floor(local.avail / 1024) +
+    " MiB。数据区可用 " + Math.floor(local.data / 1024) + " MiB。" : "";
   get("wakeHelp").textContent = state.active ? "当前会话中。先结束会话，等恢复待机后再说下一个唤醒词。" :
-    state.waking || (saved.standby && state.poll) ? "待机直唤已开启。直接说左侧已保存的唤醒词，不用先喊「小爱同学」。" :
+    state.waking || onSpeaker ? "直接说已保存的唤醒词，不用先喊「小爱同学」。" :
     "可在工作台选择「口令分流」，说「小爱同学，开始双子对话」，听到双音后说唤醒词，等短音再说内容。";
   get("gemini").textContent = state.gemini ? "已读取密钥" : "未配置";
   get("gemini").classList.toggle("good", state.gemini);

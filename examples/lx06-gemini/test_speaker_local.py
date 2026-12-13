@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import suppress
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -40,7 +41,7 @@ elif role == "assistant":
 elif role == "arecord":
     assert "-D" in sys.argv and sys.argv[sys.argv.index("-D") + 1] == "noop"
     assert "S32_LE" in sys.argv and "16000" in sys.argv
-    duration = int(sys.argv[sys.argv.index("-d") + 1])
+    duration = int(sys.argv[sys.argv.index("-d") + 1]) if "-d" in sys.argv else 90
     until = time.monotonic() + duration
     while time.monotonic() < until:
         os.write(1, Path(os.environ["CAPTURE"]).read_bytes())
@@ -97,6 +98,31 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.wake_enabled = False
         self.wake_mode = None
+        self.device_plan = "off"
+        self.device_words = b"test keyword bundle"
+        self.device_digest = sha256(self.device_words).hexdigest()
+        self.device_ack = b"ok"
+        self.device_bad_asset = False
+        # The listener can issue a status GET before asyncSetUp returns.
+        self.device_ram = 125000 if self._testMethodName.startswith("test_device_low_resources") else 256000
+        self.device_assets = {
+            "ld-linux-armhf.so.3": b'#!/bin/sh\nshift 2\nexec "$@"\n',
+            "lx06-kws": (
+                b"#!/usr/bin/python3\n"
+                b"import os, sys, time\nfrom pathlib import Path\n"
+                b"with open(os.environ['EVENTS'], 'a') as log: print('detector', os.getpid(), file=log)\n"
+                b"assert Path(sys.argv[1]).read_bytes() == b'test keyword bundle'\n"
+                b"behavior = Path(os.environ['HOME']) / 'beat-behavior'\n"
+                b"count = 0\n"
+                b"while sys.stdin.buffer.read(1280):\n"
+                b"    count += 1\n"
+                b"    mode = behavior.read_text().strip() if behavior.exists() else 'ok'\n"
+                b"    if mode != 'none' and (count == 1 or (mode == 'ok' and count % 25 == 0)):\n"
+                b"        Path('.beat').write_text(str(count) + '\\n')\n"
+                b"    hit = Path(os.environ['HOME']) / 'hit'\n"
+                b"    if hit.exists(): print(hit.read_text().strip(), flush=True); sys.exit()\n"
+            ),
+        }
         self.wake_upload = bytearray()
         self.upload = bytearray()
         self.connections = set()
@@ -121,6 +147,28 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
         }
         if self._testMethodName.startswith("test_standby"):
             overrides["wake_interval"] = "3"
+        if self._testMethodName.startswith("test_device"):
+            overrides["wake_interval"] = "2"
+            library = (SOURCE / "local-wake.sh").read_text(encoding="utf-8")
+            resource_mock = (
+                'kws_resources() {\n'
+                '    kws_ram=$(cat "$assets/mock-ram")\n'
+                '    kws_available=160000\n'
+                '    kws_data=128000\n'
+                '    kws_tmp=96000\n'
+                '}\n\n'
+            )
+            start = library.index("kws_resources() {")
+            end = library.index("kws_status() {", start)
+            library = library[:start] + resource_mock + library[end:]
+            library = library.replace("kws_refresh=15", "kws_refresh=2")
+            library = library.replace("kws_start_timeout=18", "kws_start_timeout=3")
+            library = library.replace("kws_beat_timeout=10", "kws_beat_timeout=3")
+            (self.folder / "local-wake.sh").write_text(library)
+            (self.folder / "mock-ram").write_text(str(self.device_ram))
+            manifest = "".join(f"{sha256(body).hexdigest()}  {name}\n"
+                               for name, body in self.device_assets.items())
+            (self.folder / "kws-manifest").write_text(manifest)
         for index, line in enumerate(script):
             name = line.partition("=")[0]
             if name in overrides:
@@ -191,6 +239,25 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
             self.requests.append((method, route))
             if method == b"GET" and route == b"/boot/ready":
                 writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            elif method == b"GET" and route.startswith(b"/kws/"):
+                response = b""
+                if route.startswith(b"/kws/status?"):
+                    response = self.device_plan.encode()
+                    if response == b"local":
+                        response += b"-" + self.device_digest.encode()
+                elif route.startswith(b"/kws/asset/"):
+                    response = self.device_assets[route.rsplit(b"/", 1)[1].decode()]
+                    if self.device_bad_asset:
+                        response = b"corrupt asset"
+                elif route == f"/kws/words/{self.device_digest}".encode():
+                    response = self.device_words
+                elif route == f"/kws/hit/{self.device_digest}/text".encode():
+                    response = self.device_ack
+                else:
+                    self.fail(f"Unexpected local keyword request {route!r}")
+                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                             + str(len(response)).encode() + b"\r\n\r\n" + response)
                 await writer.drain()
             elif method == b"GET" and route == b"/audio/out":
                 writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + REPLY)
@@ -386,6 +453,87 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(capture_pids), 2)
         self.assertFalse(Path(f"/proc/{capture_pids[0]}").exists())
         self.assertEqual(self.server_errors, [])
+
+    async def test_device_local_hit_releases_capture_and_starts_one_call(self):
+        await self.wait_until(lambda: any(b"state=idle" in route for _, route in self.requests))
+        self.assertNotIn("arecord", [role for role, _ in self.log()])
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(role == "detector" for role, _ in self.log()))
+        local_pids = [pid for role, pid in self.log() if role in {"detector", "arecord"}]
+        (self.folder / "hit").write_text("text")
+        await self.wait_until(lambda: (b"PUT", b"/audio/in?mode=text") in self.requests)
+        self.assertIn((b"GET", f"/kws/hit/{self.device_digest}/text".encode()), self.requests)
+        self.assertEqual(self.requests.count((b"GET", b"/audio/out")), 1)
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
+        self.assertNotIn((b"GET", b"/wake/enabled"), self.requests)
+        self.assertEqual(len(local_pids), 2)
+        for pid in local_pids:
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.device_plan = "off"
+        self.write_event("RecognizeResult", True, "结束双子对话")
+        await self.wait_until(lambda: any(role == "close" for role, _ in self.log()))
+
+    async def test_device_revoked_and_denied_local_hit_upload_nothing(self):
+        self.device_ack = b"no"
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(role == "detector" for role, _ in self.log()))
+        (self.folder / "hit").write_text("text")
+        await self.wait_until(lambda: any(b"/kws/hit/" in route for _, route in self.requests))
+        (self.folder / "hit").unlink()
+        await self.wait_until(lambda: [role for role, _ in self.log()].count("detector") == 2)
+        self.device_plan = "off"
+        await self.wait_until(lambda: any(b"state=local" in route for _, route in self.requests))
+        local_pids = [pid for role, pid in self.log() if role in {"detector", "arecord"}]
+        await self.wait_until(lambda: all(not Path(f"/proc/{pid}").exists() for pid in local_pids))
+        self.assertNotIn((b"GET", b"/audio/out"), self.requests)
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
+
+    async def test_device_low_resources_only_upload_after_explicit_pc_response(self):
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(b"state=low" in route for _, route in self.requests))
+        self.assertNotIn("arecord", [role for role, _ in self.log()])
+        self.device_plan = "pc"
+        await self.wait_until(lambda: self.wake_upload == CAPTURE)
+        self.assertNotIn("detector", [role for role, _ in self.log()])
+
+    async def test_device_refuses_tampered_assets_before_capture(self):
+        self.device_bad_asset = True
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(b"state=failed" in route for _, route in self.requests))
+        self.assertNotIn("detector", [role for role, _ in self.log()])
+        self.assertNotIn("arecord", [role for role, _ in self.log()])
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
+
+    async def test_device_factory_call_preempts_local_microphone(self):
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(role == "detector" for role, _ in self.log()))
+        local_pids = [pid for role, pid in self.log() if role in {"detector", "arecord"}]
+        self.write_event("RecognizeResult", True, "开始双子对话")
+        await self.wait_until(lambda: self.upload == CAPTURE)
+        self.assertIn((b"PUT", b"/audio/in"), self.requests)
+        for pid in local_pids:
+            self.assertFalse(Path(f"/proc/{pid}").exists())
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
+
+    async def test_device_without_first_heartbeat_never_reports_local(self):
+        (self.folder / "beat-behavior").write_text("none")
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(role == "detector" for role, _ in self.log()))
+        await self.wait_until(lambda: not any((folder / "kws").exists()
+                                              for folder in self.folder.glob("control.*")))
+        self.device_plan = "off"
+        await self.wait_until(lambda: any(b"state=failed" in route for _, route in self.requests))
+        self.assertFalse(any(b"state=local" in route for _, route in self.requests))
+
+    async def test_device_stalled_heartbeat_releases_cache_and_reports_failed(self):
+        (self.folder / "beat-behavior").write_text("stall")
+        self.device_plan = "local"
+        await self.wait_until(lambda: any(b"state=local" in route for _, route in self.requests))
+        await self.wait_until(lambda: not any((folder / "kws").exists()
+                                              for folder in self.folder.glob("control.*")))
+        self.device_plan = "off"
+        await self.wait_until(lambda: any(b"state=failed" in route for _, route in self.requests))
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
 
 
 if __name__ == "__main__":

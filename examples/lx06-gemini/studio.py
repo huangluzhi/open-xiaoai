@@ -19,6 +19,7 @@ from install_asr import ROOT
 from integrations import Integration, request_reply, save_secret
 from local_speech import Decoder, normalized, pronunciation
 from keyword_audio import WakeDetector
+from device_wake import DeviceWake
 import virtual_mic
 from voice_actions import copy_text, synthesize, type_text
 
@@ -39,6 +40,7 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     mode: Literal["live", "text", "audio", "both", "agent", "gate"] = "live"
     standby: bool = False
+    engine: Literal["pc", "auto", "device"] = "pc"
     rules: list[Rule] = Field(default_factory=lambda: [
         Rule(word="你好小智", mode="live"),
         Rule(word="开始听写", mode="text"),
@@ -95,6 +97,7 @@ class Studio:
         self.settings = Settings.model_validate(data)
         self.secret = self.secret_path(self.settings.integration, self.key_id)
         self.settings.integration.has_key = self.secret.exists()
+        self.device_wake = DeviceWake(self)
         self.asr_ready = True
         self.connected_port = True
         self.bind_error = ""
@@ -168,7 +171,7 @@ class Studio:
     def status(self):
         now = time.monotonic()
         return dict(active=self.active, level=self.level, partial=self.partial, asr=self.asr_ready,
-                    bridge=self.connected_port, bind_error=self.bind_error,
+                    bridge=self.connected_port, bind_error=self.bind_error, device_wake=self.device_wake.status(),
                     last_contact=self.last_contact, problem=self.problem, fallback=self.fallback,
                     poll=self.poll_time is not None and now - self.poll_time < 40,
                     waking=self.waking, lines=list(self.lines), recorded=len(self.recording),
@@ -217,7 +220,11 @@ class Studio:
             return result[1].mode
 
     async def standby(self, frames):
-        if not self.asr_ready or self.waking or not self.settings.standby or self.active:
+        assignment = self.device_wake.status()
+        if assignment["online"] and assignment["assigned"] != "pc":
+            return
+        if (not self.asr_ready or self.waking or not self.settings.standby or self.active
+                or self.settings.engine == "device"):
             return
         self.waking = True
         try:

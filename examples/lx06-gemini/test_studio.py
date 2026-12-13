@@ -214,6 +214,46 @@ class PairedRecognitionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.studio.select("both")
 
+    @unittest.skipUnless((Path(__file__).parent / "build/kws-arm/runtime/kws-manifest").exists(),
+                         "Build the pinned ARM runtime for full integration")
+    async def test_local_keyword_through_paired_bridge(self):
+        from hashlib import sha256
+        self.studio.settings = Settings(standby=True, engine="device", rules=[
+            dict(word="小爱记", mode="text"), dict(word="小爱听", mode="audio")])
+        header, _ = await self.request("/wake/enabled")
+        self.assertIn(b"204", header)
+        _, response = await self.request("/kws/status?ram=240000&avail=120000&data=0&state=idle")
+        value = (await response.read()).decode("ascii")
+        self.assertTrue(value.startswith("local-"))
+        digest = value[6:]
+        _, response = await self.request("/kws/words/" + digest)
+        words = await response.read()
+        self.assertEqual(sha256(words).hexdigest(), digest)
+        self.assertIn(b"@text", words)
+        folder = self.studio.device_wake.folder
+        for entry in (folder / "kws-manifest").read_text().splitlines():
+            checksum, name = entry.split()
+            _, response = await self.request("/kws/asset/" + name)
+            self.assertEqual(sha256(await response.read()).hexdigest(), checksum)
+        _, response = await self.request("/kws/status?ram=240000&avail=90000&data=0&state=local")
+        self.assertEqual((await response.read()).decode("ascii"), value)
+        self.assertEqual(self.studio.status()["device_wake"]["state"], "local")
+        header, reply = await self.request("/kws/hit/" + digest + "/text")
+        self.assertEqual(await reply.read(), b"ok")
+        self.assertTrue(self.queue.empty())
+        self.assertFalse(self.studio.recording or self.studio.lines)
+        await self.request("/audio/out")
+        header, _ = await self.request("/audio/in?mode=text", self.message)
+        self.assertIn(b"204", header)
+        self.assertEqual(normalized(self.studio.lines[0]["text"]), "今天阳光很好")
+
+    async def test_auto_cannot_start_pc_capture_while_local_selected(self):
+        self.studio.settings = Settings(standby=True, engine="auto")
+        with patch.object(self.studio.device_wake, "status", return_value={"online": True, "assigned": "local"}), \
+                patch.object(self.studio, "wait_word") as decoder:
+            self.assertIsNone(await self.studio.standby(samples(self.keyword)))
+            decoder.assert_not_called()
+
     async def test_original_firmware_gate(self):
         head, downstream = await self.request("/audio/out")
         head, _ = await self.request("/audio/in", self.keyword + self.message)

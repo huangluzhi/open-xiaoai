@@ -94,9 +94,13 @@ class AudioBridge:
             mode = None
             if self.studio:
                 self.studio.last_contact = time.strftime("%H:%M:%S")
+                if request.method == b"GET" and request.target.startswith(b"/kws/"):
+                    await self.studio.device_wake.handle(request.target, writer)
+                    return
                 if request.method == b"GET" and request.target == b"/wake/enabled":
                     self.studio.poll_time = time.monotonic()
-                    enabled = self.studio.asr_ready and self.studio.settings.standby and not self.active
+                    enabled = (self.studio.asr_ready and self.studio.settings.standby
+                               and self.studio.settings.engine != "device" and not self.active)
                     body = b"on" if enabled else b""
                     await self.wake_response(writer, body)
                     return
@@ -115,6 +119,8 @@ class AudioBridge:
                 if request.target.startswith(b"/audio/in?mode="):
                     mode = request.target.split(b"=", 1)[1].decode("ascii")
             if request.method == b"GET" and request.target in (b"/boot/ready", b"/boot/waiting"):
+                if self.studio:
+                    self.studio.device_wake.reset_failure()
                 state = "语音指令已就绪" if request.target == b"/boot/ready" else "等待原厂语音服务"
                 print(f"配对音箱已启动，{state}。", flush=True)
                 writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")

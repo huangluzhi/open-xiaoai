@@ -1,5 +1,6 @@
 """Offline build for the owner's LX06 1.94.41. This program does not access USB."""
 
+import argparse
 from datetime import datetime, timezone
 import hashlib
 from ipaddress import IPv4Address
@@ -147,7 +148,32 @@ def shared_audio(work):
     return modified
 
 
-def add_voice_app(source, destination, timestamp, host):
+def device_assets():
+    runtime = ROOT / "build/kws-arm/runtime"
+    manifest = (runtime / "kws-manifest").read_bytes()
+    fingerprint = (runtime.parent / "device-kws-source.sha256").read_text().strip()
+    if sha((SPEAKER / "device-kws.c").read_bytes()) != fingerprint:
+        raise ValueError("Rebuild the ARM detector after editing its source")
+    files = {}
+    for line in manifest.decode("ascii").splitlines():
+        checksum, name = line.split("  ")
+        if Path(name).name != name or name in files or name.startswith("."):
+            raise ValueError("Invalid device asset name")
+        source = runtime / name
+        if not source.is_file() or source.is_symlink() or sha(source.read_bytes()) != checksum:
+            raise ValueError("Device asset hash mismatch")
+        files[name] = checksum
+    if not {"lx06-kws", "ld-linux-armhf.so.3", "encoder.onnx", "decoder.onnx", "joiner.onnx",
+            "tokens.txt", "libsherpa-onnx-c-api.so", "libonnxruntime.so"} <= files.keys():
+        raise ValueError("Incomplete ARM runtime")
+    library = (SPEAKER / "local-wake.sh").read_bytes()
+    if not library.strip() or b"\r" in library or b"\0" in library:
+        raise ValueError("Invalid local wake script")
+    subprocess.run(["/bin/sh", "-n"], input=library, check=True)
+    return {"kws-manifest": manifest, "local-wake.sh": library}
+
+
+def add_voice_app(source, destination, timestamp, device_files, host):
     original, start = read_entries(source)
     stamp = str(timestamp).encode("ascii")
     definitions = {
@@ -162,6 +188,8 @@ def add_voice_app(source, destination, timestamp, host):
         raise ValueError("Expected one voice server setting")
     voice = voice.replace(server, f"server=https://{host}:4399".encode("ascii"))
     definitions[ASSETS + b"/voice-session.sh"] = (b"R", b"644", voice)
+    for name, content in device_files.items():
+        definitions[ASSETS + b"/" + name.encode()] = (b"R", b"644", content)
     listener = (ROOT / "build/lx06-events").read_bytes()
     source_digest = (ROOT / "build/arm-tools/events-source.sha256").read_text().strip()
     if sha((SPEAKER / "events.c").read_bytes()) != source_digest:
@@ -217,6 +245,11 @@ def add_voice_app(source, destination, timestamp, host):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--device-wake", action="store_true",
+                        help="Embed the verified local wake controller and pinned manifest")
+    args = parser.parse_args()
+    device_files = device_assets() if args.device_wake else {}
     host = validate_source()
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
@@ -230,7 +263,7 @@ def main():
         empty = temp / "empty"
         empty.mkdir()
         export_pseudo(DEFAULT_IMAGE, source)
-        expected, additions, modified = add_voice_app(source, combined, now, host)
+        expected, additions, modified = add_voice_app(source, combined, now, device_files, host)
         root = expected[b"/"]
         block_size = read_superblock(DEFAULT_IMAGE)[2]
         subprocess.run([
@@ -250,6 +283,11 @@ def main():
         if differences:
             raise ValueError(f"Repack mismatch: {len(differences)}, including {differences[:3]!r}")
         check_built_service(image)
+        for asset, content in device_files.items():
+            actual_bytes = subprocess.check_output(["unsquashfs", "-cat", str(image),
+                                                    f"usr/share/lx06-live/{asset}"])
+            if actual_bytes != content:
+                raise ValueError("Local wake control files differ after build")
         data = image.read_bytes()
         digest = sha(data)
         candidate = build / f"LX06-1.94.41-voice-{digest[:12]}.squashfs"
@@ -259,6 +297,7 @@ def main():
             "factory_entries_preserved": len(actual) - len(additions) - len(modified),
             "audio_changes": modified,
             "additions": additions, "xz_options_bytes": read_superblock(image)[4],
+            "device_manifest": sha(device_files["kws-manifest"]) if device_files else None,
             "startup_registration": "tested from extracted image"
         }
         with candidate.open("xb") as stream:

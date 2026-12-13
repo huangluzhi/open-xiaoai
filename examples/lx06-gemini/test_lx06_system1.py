@@ -1,6 +1,7 @@
 """Offline Windows USB transfer tests using synthetic system images."""
 
 import ctypes
+import json
 from pathlib import Path
 import struct
 import sys
@@ -148,6 +149,61 @@ class System1Test(unittest.TestCase):
                      patch.object(slot.usb, "report")):
             mock.start()
             self.addCleanup(mock.stop)
+
+    def pin_device_fixture(self, extra=b""):
+        size = self.peer.span + slot.backup.PAGE
+        image = bytearray(b"d" * size)
+        image[:4] = b"hsqs"
+        struct.pack_into("<HH", image, 28, 4, 0)
+        struct.pack_into("<Q", image, 40, size)
+        image = bytes(image) + extra
+        pin = slot.digest(image)
+        file = slot.ROOT / "build" / f"LX06-1.94.41-voice-{pin[:12]}.squashfs"
+        file.write_bytes(image)
+        local = slot.ROOT / ".local"
+        local.mkdir(exist_ok=True)
+        (local / "verified-images.json").write_text(json.dumps({"device_image_sha256": pin}))
+        return image.ljust(slot.EXTENT, b"\xff")
+
+    def test_device_upgrade_and_rollback_cover_larger_image(self):
+        device = self.pin_device_fixture()
+        old_span = self.peer.span
+        standby = slot.standby_image(old_span)
+        self.peer.current = standby
+        self.peer.span = old_span + slot.ERASE_BLOCK
+        with patch.object(slot.sys, "argv", ["lx06_system1.py", "upgrade-device", "--preflight"]), \
+                patch.object(slot.usb, "device_handle") as connect, patch("builtins.print") as output:
+            slot.main()
+            connect.assert_not_called()
+            plan = json.loads(output.call_args.args[0])
+            self.assertEqual(plan["write_bytes"], self.peer.span)
+            self.assertEqual(plan["source_slot_sha256"], slot.digest(standby))
+            self.assertEqual(plan["target_slot_sha256"], slot.digest(device))
+        slot.verify_and_apply(None, "upgrade-device")
+        self.assertEqual(self.peer.current, device)
+        self.assertEqual(self.peer.readbacks, 4)
+        slot.verify_and_apply(None, "rollback-device")
+        self.assertEqual(self.peer.current, standby)
+        self.assertEqual(self.peer.readbacks, 8)
+        self.assertEqual(self.peer.writes, 2)
+
+    def test_device_transition_refuses_unknown_source_and_changed_tail(self):
+        self.pin_device_fixture()
+        for observed in (self.peer.app, slot.standby_image(self.peer.span)[:-1] + b"x"):
+            self.peer.current = observed
+            with self.assertRaisesRegex(ValueError, "pinned source"):
+                slot.verify_and_apply(None, "upgrade-device")
+        self.assertEqual(self.peer.writes, 0)
+
+    def test_device_preflight_requires_explicit_pin_and_clean_padding(self):
+        with patch.object(slot.sys, "argv", ["lx06_system1.py", "upgrade-device", "--preflight"]), \
+                patch.object(slot.usb, "device_handle") as connect:
+            with self.assertRaisesRegex(ValueError, "No verified device image pinned"):
+                slot.main()
+            self.pin_device_fixture(extra=b"x")
+            with self.assertRaisesRegex(ValueError, "Unexpected data following"):
+                slot.main()
+            connect.assert_not_called()
 
     def test_install_double_check_and_restore(self):
         slot.verify_and_apply(None, "install")
