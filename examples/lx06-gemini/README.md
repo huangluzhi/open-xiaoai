@@ -1,8 +1,8 @@
-# 小爱音箱 Pro LX06 接入 Gemini Live
+# 小爱声台 · 小爱音箱 Pro LX06
 
-这个示例在小爱音箱 Pro LX06 的 1.94.41 固件上验证过。音箱识别开始和结束口令，在两条口令之间把音频传给配对的 Windows 电脑。电脑负责连接 Google Gemini Live，音箱播放中文回复。
+这个示例在小爱音箱 Pro LX06 的 1.94.41 固件上验证过。在 Windows 上运行小爱声台，可以使用 Gemini Live、本地听写、虚拟麦克风和外部助手。音箱负责拾音和播放，Windows 负责识别和处理。
 
-原厂小爱仍负责普通指令。电脑关机、休眠或服务退出时，Gemini 不可用。这个示例使用专用的配对音频通道，无需开放 SSH 或让电脑执行音箱上的任意命令。
+原厂小爱仍负责普通指令。小爱声台功能依赖电脑在线。音箱与电脑通过配对证书建立双向 TLS 音频连接。
 
 ## 日常使用
 
@@ -15,13 +15,23 @@
 
 每次通话最长 90 秒。为了避免两个助手同时答复，音箱只在完整匹配两条切换口令时短暂重启原厂语音服务，电脑端也要求模型对这两条口令保持静默。
 
+在[小爱声台](http://127.0.0.1:4400/)选择工作模式并保存。原有开始口令会进入保存的模式。在「口令分流」模式下，听到上升双音后先说保存的自定义词，等短音再说内容。待机版固件轮询上线后，可以在「唤醒词」中主动开启「待机直接唤醒」。此时直接说保存的口令，听到上升双音再说内容。音箱按约 15 秒分段传送待机音频，只有配对电脑运行时才能检测自定义词。
+
+「输入与输出」可配置听写去向、90 秒以内的会话时长，以及将声音送到已安装的 Steam 或 VB-CABLE 虚拟麦克风。选择「音频输入」或「音频＋文字」后，也可以从本机接口 `GET /api/pcm` 读取流，需携带 `X-LX06: 1` 请求头。格式为 16 kHz、16 位小端、单声道 PCM。「模型与联动」可配置 Gemini 参数、OpenAI 兼容接口和 Webhook。AI 服务报错时，同一会话改为仅在工作台显示的本地听写。下次唤醒使用原配置。
+
 ## 配置电脑
 
-以下命令在当前示例目录中运行。使用 Windows x64、Python 3.12 和 PowerShell。先阅读[项目协议](../../agreement.md)，准备好自己的 [Google AI Studio 密钥](https://aistudio.google.com/apikey)。实际调用可能产生费用。
+以下命令在当前示例目录中运行。使用 Windows x64、Python 3.12 和 PowerShell。建议先阅读[项目协议](../../agreement.md)。如需使用 Gemini Live，准备自己的 [Google AI Studio 密钥](https://aistudio.google.com/apikey)，实际调用可能产生费用。
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe .\install_asr.py
+```
+
+安装脚本从 sherpa-onnx 的发布页下载并校验 X-ASR 中英语音识别模型和 Zipformer 中英关键词模型，只解出运行所需数据。模型保存在 `.local/`，安装完成后在本机运行。Gemini 用户可以另外设置密钥和测试播报。
+
+```powershell
 .\configure_gemini.ps1
 .\run_gemini.ps1 -Mode test
 ```
@@ -36,7 +46,7 @@ $speaker = Read-Host '音箱的局域网 IPv4'
 .\.venv\Scripts\python.exe .\pair_lx06.py $computer $speaker
 ```
 
-保留 `.local/pair`。配对程序不会覆盖已有密钥。安装与这对证书匹配的音箱端应用后，双击 [启动语音服务.cmd](启动语音服务.cmd)，或运行 `.\run_gemini.ps1 -Mode serve`。关闭窗口可结束手动启动的服务。
+保留 `.local/pair`。配对程序不会覆盖已有密钥。安装与这对证书匹配的音箱端应用后，双击 [启动语音服务.cmd](启动语音服务.cmd)，或运行 `.\run_gemini.ps1 -Mode serve`，再打开[本机工作台](http://127.0.0.1:4400/)。设置 `.\install_autostart.ps1` 可让服务在当前 Windows 账户登录后自动启动，取消后续启动可执行 `.\install_autostart.ps1 -Uninstall`。
 
 ## 音箱端和本机资料
 
@@ -61,23 +71,27 @@ python3 -B compile_events.py
 python3 -B build_voice_image.py
 ```
 
-构建会写出含配对信息的本地镜像和校验报告，不自动批准写入。部署脚本的 `.local/verified-images.json` 只用于保存独立确认的本机镜像摘要 `image_sha256`，以及适用时上一版 40 MiB 读回摘要 `previous_slot_sha256`。中断恢复中的匹配规则针对特定传输记录，无法作为通用救砖方案。
+构建会写出含配对信息的本地镜像和校验报告。确认镜像归属并保留原厂备份、原有 Gemini 配对镜像与校验记录后，将两份原始 SquashFS 的 SHA-256 保存到 `.local/verified-images.json`。原有 Gemini 镜像使用 `image_sha256`，待机版使用 `standby_image_sha256`，原流程适用的上一版 40 MiB 读回摘要使用 `previous_slot_sha256`。镜像文件须位于 `build/LX06-1.94.41-voice-<摘要前 12 位>.squashfs`。
+
+`lx06_system1.py upgrade-standby` 只接受准确匹配原有 Gemini 镜像的系统槽，`rollback-standby` 反向恢复该镜像。两个操作都核对备用槽、双读当前槽，再双读目标槽并复核备用槽。回退后可使用原 `restore` 流程恢复已核实的原厂备份。中断恢复规则只适用于相应的匹配记录。
 
 ## 隐私
 
-电脑只在配对地址的 TCP 4399 端口监听，并核对客户端证书和来源地址。音箱开机发送一次就绪状态，语音会话期间的声音由电脑转发给 Google。应用日志只记录状态、时长、音量峰值和字节数，不保存通话录音或谈话文本。原厂小爱及 Google 各自的数据处理规则仍然适用。
+音箱服务在已配对的电脑局域网地址 TCP 4399 监听，核对客户端证书与来源地址。工作台仅在 Windows 本机回环地址监听。待机直唤默认关闭。开启时，待机音频只送配对电脑做本地识别，不保留音频。正式会话按所选模式处理。Gemini Live 向 Google 发送声音，外部助手只向配置的地址发送识别文字。原厂小爱及第三方服务各自的数据处理规则仍然适用。
+
+已完成的听写文字和可选 WAV 数据仅保留在本机进程内存中，下一次会话或会话结束 10 分钟后清空。语音保留、自动键入与自动复制需主动配置。端点密钥用当前 Windows 账户的 DPAPI 保存。
 
 请勿公开 `.local/`、`backups/` 或 `build/`。构建产物包含音箱端私钥。固件升级可能覆盖本应用。
 
 ## 离线测试
 
-Windows 下的 16 项测试使用模拟 Gemini 客户端、临时证书和合成的系统槽数据。
+Windows 下的测试使用模拟服务、临时证书和合成的系统槽数据。部分测试需要已安装的识别模型、Windows 语音或虚拟声卡。
 
 ```powershell
-.\.venv\Scripts\python.exe -B -m unittest -v test_gemini_live test_lx06_live test_lx06_system1
+.\.venv\Scripts\python.exe -B -X utf8 -m unittest discover -v
 ```
 
-Linux 或 WSL 下的 3 项测试使用 GCC、curl、OpenSSL、BusyBox 和模拟音频，在回环地址验证连续进出、精确口令匹配及指令文件的截断、替换、分段写入。
+Linux 或 WSL 下的音箱脚本测试使用 GCC、curl、OpenSSL、BusyBox 和模拟音频，在回环地址验证连续进出、原有口令、待机唤醒和原厂入口抢占。
 
 ```sh
 python3 -B -m unittest -v test_speaker_local

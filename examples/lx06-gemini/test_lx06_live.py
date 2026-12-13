@@ -8,6 +8,7 @@ import ssl
 import struct
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, Mock
 
 from lx06_live import AudioBridge, tls_context
 from pair_lx06 import create_pair
@@ -24,6 +25,29 @@ IO_TIMEOUT = 3
 
 def encode_chunk(data):
     return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n"
+
+
+class WakeCloseTest(unittest.IsolatedAsyncioTestCase):
+    async def test_early_hit_can_race_last_upload_frame(self):
+        studio = Mock()
+        studio.standby = AsyncMock(return_value="text")
+        bridge = AudioBridge(HOST, studio.run, studio)
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"PUT /wake/in HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        async def finish_upload():
+            reader.feed_data(encode_chunk(bytes(1280)) + b"0\r\n\r\n")
+            reader.feed_eof()
+
+        writer = Mock()
+        writer.get_extra_info.return_value = (HOST, 12345)
+        writer.drain = AsyncMock(side_effect=finish_upload)
+        late = ssl.SSLError("late microphone frame")
+        late.reason = "APPLICATION_DATA_AFTER_CLOSE_NOTIFY"
+        writer.wait_closed = AsyncMock(side_effect=late)
+        await bridge.handle(reader, writer)
+        self.assertTrue(writer.write.call_args.args[0].endswith(b"\r\n\r\ntext"))
+        writer.close.assert_called_once()
+        self.assertTrue(reader.at_eof())
 
 
 class PairedAudioTest(unittest.IsolatedAsyncioTestCase):

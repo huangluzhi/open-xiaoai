@@ -1,6 +1,6 @@
 """Install the verified, paired voice app or put back this LX06's factory image.
 
-This is limited to two pinned files and one partition. It has no bootloader,
+This is limited to pinned files and one partition. It has no bootloader,
 environment, user-data or general command operations. The USB media format is
 the Amlogic update partition protocol (TPL, 64 KiB media records, status).
 """
@@ -28,6 +28,10 @@ PIN_FILE = ROOT / ".local/verified-images.json"
 PINS = json.loads(PIN_FILE.read_text(encoding="utf-8-sig")) if PIN_FILE.is_file() else {}
 APP_DIGEST = PINS.get("image_sha256", "")
 APP_FILE = ROOT / "build" / f"LX06-1.94.41-voice-{APP_DIGEST[:12]}.squashfs"
+STANDBY_DIGEST = PINS.get("standby_image_sha256", "")
+STANDBY_FILE = ROOT / "build" / f"LX06-1.94.41-voice-{STANDBY_DIGEST[:12]}.squashfs"
+STANDBY_CHANGES = {"upgrade-standby", "rollback-standby"}
+MODES = ("install", "restore", "repair", *sorted(STANDBY_CHANGES))
 PREVIOUS_DIGEST = PINS.get("previous_slot_sha256", "")
 PREVIOUS_SLOTS = {PREVIOUS_DIGEST} if PREVIOUS_DIGEST else set()
 OTHER_DIGEST = "2e88e5fc14370832991850d879dd271b955c9ca2a10848778ea00716af5ac4ad"
@@ -56,6 +60,17 @@ def local_images():
     if span > EXTENT or factory[span:].strip(b"\xff"):
         raise ValueError("Unexpected data past the replacement range")
     return factory, app.ljust(EXTENT, b"\xff"), span
+
+
+def standby_image(span):
+    if len(STANDBY_DIGEST) != 64 or any(c not in "0123456789abcdef" for c in STANDBY_DIGEST):
+        raise ValueError("No verified standby image pinned in .local/verified-images.json")
+    if STANDBY_DIGEST == APP_DIGEST:
+        raise ValueError("The standby and Gemini images need separate pins")
+    image = STANDBY_FILE.read_bytes()
+    if digest(image) != STANDBY_DIGEST or len(image) > span:
+        raise ValueError("Pinned standby image verification failed")
+    return image.ljust(EXTENT, b"\xff")
 
 
 def check_endpoints(device):
@@ -130,10 +145,18 @@ def expect_reply(device, expected, busy, length):
     raise TimeoutError("Device is still busy; do not remove power")
 
 
-def install_system1(device, content):
+def install_system1(device, content, mode="install"):
+    if mode not in MODES:
+        raise ValueError("Unrecognized system1 operation")
     factory, app, span = local_images()
-    if content not in (factory[:span], app[:span]):
-        raise ValueError("Only the two verified system1 images are accepted")
+    if mode == "upgrade-standby":
+        allowed = (standby_image(span)[:span],)
+    elif mode == "rollback-standby":
+        allowed = (app[:span],)
+    else:
+        allowed = (factory[:span], app[:span])
+    if content not in allowed:
+        raise ValueError("The target is not a verified system1 image for this operation")
     records = [content[start:start + RECORD_SIZE] for start in range(0, span, RECORD_SIZE)]
     headers = [media_packet(number, block) for number, block in enumerate(records)]
     setup = struct.pack("<BBHHH", 0x40, 0x30, 0, 1, 64)
@@ -182,17 +205,28 @@ def known_interrupted_update(observed, app):
 
 
 def verify_and_apply(device, mode):
+    if mode not in MODES:
+        raise ValueError("Unrecognized system1 operation")
     factory, app, span = local_images()
+    if mode in STANDBY_CHANGES:
+        standby = standby_image(span)
+        source, target = (app, standby) if mode == "upgrade-standby" else (standby, app)
+    else:
+        target = factory if mode == "restore" else app
     alternate = backup.read_image(device, 1, "system0", OTHER_LENGTH)
     if digest(alternate) != OTHER_DIGEST:
         raise ValueError("Alternate system has changed. No write.")
     original = backup.read_image(device, 1, "system1", EXTENT)
     usb.report(f"system1 before {digest(original)}")
-    target = factory if mode == "restore" else app
     if original == target:
         usb.report("Already matches target, no write.")
     else:
-        if mode == "repair":
+        if mode in STANDBY_CHANGES:
+            if original != source:
+                raise ValueError("system1 does not match the pinned source for this operation. No write.")
+            if backup.read_image(device, 1, "system1", EXTENT) != original:
+                raise ValueError("Repeated source reads differ. No write.")
+        elif mode == "repair":
             if digest(original) not in PREVIOUS_SLOTS and not known_interrupted_update(original, app):
                 name = ROOT / "backups" / datetime.now().strftime("system1-incomplete-%Y%m%d-%H%M%S.img")
                 with name.open("xb") as stream:
@@ -205,7 +239,7 @@ def verify_and_apply(device, mode):
             raise ValueError("The original and previously installed hashes do not match. No write.")
         if mode == "restore" and original != app and digest(original) not in PREVIOUS_SLOTS:
             raise ValueError("This is not the verified installed voice image. No write.")
-        install_system1(device, target[:span])
+        install_system1(device, target[:span], mode)
     checks = []
     for number in (1, 2):
         observed = backup.read_image(device, 1, "system1", EXTENT)
@@ -226,9 +260,11 @@ def verify_and_apply(device, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["install", "restore", "repair"])
+    parser.add_argument("mode", choices=MODES)
     args = parser.parse_args()
-    local_images()
+    _, _, span = local_images()
+    if args.mode in STANDBY_CHANGES:
+        standby_image(span)
     with usb.device_handle(usb.monitor_path) as monitor:
         usb.require_version_5(monitor, usb.GET_MONITOR_VERSION)
         if usb.connected_interfaces():

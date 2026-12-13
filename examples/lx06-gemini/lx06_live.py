@@ -3,17 +3,19 @@
 import argparse
 import asyncio
 from contextlib import suppress
+import errno
 import json
 import logging
 import os
 from pathlib import Path
 import ssl
+import time
 import struct
 import wave
 
 import h11
 
-from gemini_live import DEFAULT_MODEL, converse, smoke_test
+from gemini_live import DEFAULT_MODEL, smoke_test
 from pair_lx06 import PAIR, local_address
 
 
@@ -71,7 +73,8 @@ async def microphone(reader, http):
 class AudioBridge:
     """One paired loudspeaker. No device-control messages or shell interface."""
 
-    def __init__(self, speaker_ip, run_conversation):
+    def __init__(self, speaker_ip, run_conversation, studio=None):
+        self.studio = studio
         self.speaker_ip = speaker_ip
         self.run_conversation = run_conversation
         self.output = None
@@ -79,6 +82,7 @@ class AudioBridge:
         self.conversation = None
 
     async def handle(self, reader, writer):
+        wake_replied = False
         try:
             if writer.get_extra_info("peername")[0] != self.speaker_ip:
                 return
@@ -87,6 +91,29 @@ class AudioBridge:
                 request = await next_event(reader, http)
             if not isinstance(request, h11.Request):
                 return
+            mode = None
+            if self.studio:
+                self.studio.last_contact = time.strftime("%H:%M:%S")
+                if request.method == b"GET" and request.target == b"/wake/enabled":
+                    self.studio.poll_time = time.monotonic()
+                    enabled = self.studio.asr_ready and self.studio.settings.standby and not self.active
+                    body = b"on" if enabled else b""
+                    await self.wake_response(writer, body)
+                    return
+                if request.method == b"PUT" and request.target == b"/wake/in":
+                    hit = await self.studio.standby(microphone(reader, http))
+                    await self.wake_response(writer, hit.encode("ascii") if hit else b"")
+                    wake_replied = True
+                    # curl needs the response before it can stop arecord.
+                    # Discard frames already in transit before TLS shutdown.
+                    if http.their_state is not h11.DONE:
+                        with suppress(TimeoutError, h11.RemoteProtocolError):
+                            async with asyncio.timeout(1):
+                                while isinstance(await next_event(reader, http), h11.Data):
+                                    pass
+                    return
+                if request.target.startswith(b"/audio/in?mode="):
+                    mode = request.target.split(b"=", 1)[1].decode("ascii")
             if request.method == b"GET" and request.target in (b"/boot/ready", b"/boot/waiting"):
                 state = "语音指令已就绪" if request.target == b"/boot/ready" else "等待原厂语音服务"
                 print(f"配对音箱已启动，{state}。", flush=True)
@@ -96,11 +123,11 @@ class AudioBridge:
                 if self.output is not None:
                     return
                 await self.downstream(reader, writer)
-            elif request.method == b"PUT" and request.target == b"/audio/in":
+            elif request.method == b"PUT" and (request.target == b"/audio/in" or mode):
                 if self.active or self.output is None:
                     writer.write(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
                     return
-                await self.upstream(reader, writer, http)
+                await self.upstream(reader, writer, http, mode)
             else:
                 writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
         except (TimeoutError, ConnectionError, h11.RemoteProtocolError):
@@ -110,8 +137,19 @@ class AudioBridge:
             print(f"语音会话失败，错误类型 {type(error).__name__}", flush=True)
         finally:
             writer.close()
-            with suppress(ConnectionError, TimeoutError):
-                await asyncio.wait_for(writer.wait_closed(), timeout=2)
+            try:
+                with suppress(ConnectionError, TimeoutError):
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+            except ssl.SSLError as error:
+                if not wake_replied or error.reason != "APPLICATION_DATA_AFTER_CLOSE_NOTIFY":
+                    raise
+
+    async def wake_response(self, writer, body):
+        if body:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+        else:
+            writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+        await writer.drain()
 
     async def downstream(self, reader, writer):
         self.output = writer
@@ -128,7 +166,7 @@ class AudioBridge:
                 if self.conversation is not None:
                     self.conversation.cancel()
 
-    async def upstream(self, reader, writer, http):
+    async def upstream(self, reader, writer, http, mode):
         self.active = True
         output = self.output
         if http.they_are_waiting_for_100_continue:
@@ -147,9 +185,10 @@ class AudioBridge:
                 yield frame
 
         try:
-            print("音箱已启动 Gemini 语音会话。", flush=True)
+            print("Paired speaker session started.", flush=True)
             async with asyncio.timeout(SESSION_SECONDS):
-                self.conversation = asyncio.create_task(self.run_conversation(samples(), play))
+                call = self.run_conversation(samples(), play, mode) if mode else self.run_conversation(samples(), play)
+                self.conversation = asyncio.create_task(call)
                 await self.conversation
             writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
             await writer.drain()
@@ -160,56 +199,62 @@ class AudioBridge:
             print("已停止传送音频。", flush=True)
 
 
-async def serve(key, model):
+async def bind_speaker(bridge, host, context, wait_for_port):
+    while True:
+        try:
+            return await asyncio.start_server(bridge.handle, host, PORT, ssl=context,
+                                                ssl_handshake_timeout=8)
+        except OSError as error:
+            if not wait_for_port:
+                raise
+            if error.errno in (errno.EADDRNOTAVAIL, 10049):
+                bridge.studio.bind_error = f"等待电脑获得配对地址 {host}，联网后自动接入音箱。"
+            elif error.errno in (errno.EADDRINUSE, 10048):
+                bridge.studio.bind_error = f"端口 {PORT} 被占用，释放后自动接入音箱。"
+            else:
+                raise
+            await asyncio.sleep(3)
+
+
+async def serve(key, model, wait_for_port=False):
     settings = json.loads((PAIR / "addresses.json").read_text(encoding="ascii"))
     host = str(local_address(settings["computer"]))
     peer = str(local_address(settings["speaker"]))
 
-    async def call(samples, play):
-        started = asyncio.get_running_loop().time()
-        input_count = 0
-        output_count = 0
-        peak = 0
+    from dashboard import Dashboard
+    from studio import Studio
+    from local_speech import recognizer
 
-        async def input_audio():
-            nonlocal input_count, peak
-            async for data in samples:
-                input_count += len(data)
-                peak = max(peak, max(abs(sample[0]) for sample in struct.iter_unpack("<h", data)))
-                if input_count % 64000 == 0:
-                    print(f"音箱上行 {input_count / 32000:.1f} 秒，近 2 秒峰值 {peak}", flush=True)
-                    peak = 0
-                yield data
-
-        async def output_audio(data):
-            nonlocal output_count
-            await play(data)
-            if not output_count:
-                print("已收到 Gemini 返回的首段语音。", flush=True)
-            output_count += len(data)
-
-        try:
-            await converse(key, input_audio(), output_audio, model=model)
-        finally:
-            duration = asyncio.get_running_loop().time() - started
-            print(f"用时 {duration:.1f} 秒，输入 {input_count} 字节，模型音频 {output_count} 字节。", flush=True)
-
-    bridge = AudioBridge(peer, call)
-    server = await asyncio.start_server(bridge.handle, host, PORT, ssl=tls_context(PAIR),
-                                        ssl_handshake_timeout=8)
-    print(f"等待配对音箱 {peer}。本地服务 {host}:{PORT}，模型 {model}。", flush=True)
-    async with server:
-        await server.serve_forever()
+    studio = Studio(key, model)
+    try:
+        await asyncio.to_thread(recognizer)
+    except (OSError, ImportError, RuntimeError, ValueError):
+        studio.asr_ready = False
+        print("本地识别模型不可用，Gemini 和音频输入仍可使用。", flush=True)
+    panel = Dashboard(studio, peer)
+    bridge = AudioBridge(peer, studio.run, studio)
+    context = tls_context(PAIR)
+    studio.connected_port = False
+    admin = await asyncio.start_server(panel.handle, "127.0.0.1", panel.port)
+    async with admin:
+        print(f"Dashboard: http://127.0.0.1:{panel.port}/", flush=True)
+        server = await bind_speaker(bridge, host, context, wait_for_port)
+        async with server:
+            studio.connected_port = True
+            studio.bind_error = ""
+            print(f"等待配对音箱 {peer}。本地服务 {host}:{PORT}，模型 {studio.settings.model}。", flush=True)
+            await server.serve_forever()
 
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["test", "serve"])
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--wait-for-port", action="store_true")
     args = parser.parse_args()
-    key = os.environ.pop("GEMINI_API_KEY")
+    key = os.environ.pop("GEMINI_API_KEY", "")
     if args.mode == "serve":
-        await serve(key, args.model)
+        await serve(key, args.model, args.wait_for_port)
         return
     audio = await smoke_test(key, model=args.model)
     OUTPUT.parent.mkdir(exist_ok=True)

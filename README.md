@@ -3,7 +3,7 @@
 
 # Open-XiaoAI
 
-本分支新增 [小爱音箱 Pro LX06 1.94.41 接入 Gemini Live](examples/lx06-gemini/README.md)，包含本地口令、双向 TLS 配对和 Windows 语音服务。该版本使用独立的音箱端应用，请按示例说明核对兼容性。
+本分支提供 [小爱声台 · 小爱音箱 Pro LX06 1.94.41](examples/lx06-gemini/README.md)，包含待机自定义唤醒、双向 TLS 配对、本地听写、音频输出和 Gemini Live。安装前请按示例说明核对兼容性。
 
 让小爱音箱「听见你的声音」，解锁无限可能。
 

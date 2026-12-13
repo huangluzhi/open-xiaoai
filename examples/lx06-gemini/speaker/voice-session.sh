@@ -1,14 +1,21 @@
 #!/bin/sh
-# LX06 voice app. Only an explicit, final local speech command starts a call.
-# The PC receives live audio only between the start and end tones.
+# LX06 voice app. Standby audio requires an explicit opt-in on the paired PC.
 set -u
 umask 077
 assets=/usr/share/lx06-live
 instructions=/tmp/mico_aivs_lab/instruction.log
 server="${LX06_SERVER:?Missing paired server}"
 assistant=/etc/init.d/mico_aivs_lab
+wake_interval=15
 
 voice_call() {
+    call_id=$1
+    input_route=/audio/in
+    if [ "$2" != default ]; then
+        input_route="/audio/in?mode=$2"
+    fi
+    # Let the controller resume standby even if the audio directory cannot open.
+    trap 'printf "call-done %s\n" "$call_id" >&3' EXIT
     work=$(mktemp -d /tmp/lx06-call.XXXXXX) || exit 1
     playback=
     download=
@@ -28,6 +35,7 @@ voice_call() {
         if [ "$announced" = yes ]; then
             aplay -q "$assets/close.wav"
         fi
+        printf 'call-done %s\n' "$call_id" >&3
     }
     trap finish EXIT
     trap 'exit 0' INT TERM
@@ -55,10 +63,89 @@ voice_call() {
         --buffer-size 1440 --period-size 360 > "$work/input" &
     capture=$!
     curl -q --config "$assets/local.curl" --max-time 93 \
-        --header 'Expect:' --upload-file - "$server/audio/in" < "$work/input" > /dev/null &
+        --header 'Expect:' --upload-file - "$server$input_route" < "$work/input" > /dev/null &
     upload=$!
     while kill -0 "$upload" 2>/dev/null && kill -0 "$download" 2>/dev/null; do
         sleep 0.1
+    done
+}
+
+stop_child() {
+    if [ -n "$1" ]; then
+        kill "$1" 2>/dev/null || true
+        wait "$1" 2>/dev/null || true
+    fi
+}
+
+listen_for_wake() {
+    wake_id=$1
+    wake_input="$control/wake-input"
+    wake_headers="$control/wake-headers"
+    wake_reply="$control/wake-reply"
+    task=
+    mic=
+    clean_wake() {
+        trap - EXIT INT TERM
+        stop_child "$task"
+        stop_child "$mic"
+        rm -f "$wake_input" "$wake_headers" "$wake_reply"
+    }
+    trap clean_wake EXIT
+    trap 'exit 0' INT TERM
+    mkfifo "$wake_input" || exit 1
+    delay=$wake_interval
+    while :; do
+        if [ "$delay" -gt 0 ]; then
+            sleep "$delay" &
+            task=$!
+            wait "$task"
+            task=
+        fi
+        interval_start=$(date +%s)
+        : > "$wake_reply"
+        : > "$wake_headers"
+        curl -q --config "$assets/local.curl" --max-time 5 \
+            --dump-header "$wake_headers" "$server/wake/enabled" > "$wake_reply" 2>/dev/null &
+        task=$!
+        wait "$task"
+        enabled=$?
+        task=
+        if [ "$enabled" -eq 0 ] && grep -q '^HTTP/1.1 200 ' "$wake_headers" \
+            && [ "$(cat "$wake_reply")" = on ]; then
+            : > "$wake_reply"
+            : > "$wake_headers"
+            arecord -q -D noop -t raw -f S32_LE -r 16000 -c 1 -d "$wake_interval" \
+                --buffer-size 1440 --period-size 360 > "$wake_input" &
+            mic=$!
+            curl -q --config "$assets/local.curl" --max-time 18 --header 'Expect:' \
+                --dump-header "$wake_headers" --upload-file - "$server/wake/in" \
+                < "$wake_input" > "$wake_reply" 2>/dev/null &
+            task=$!
+            # Some curl versions continue writing until stdin closes, even
+            # after a successful early response. A complete mode tells us to
+            # end standby capture before the active microphone session opens.
+            while kill -0 "$task" 2>/dev/null; do
+                if grep -q '^HTTP/1.1 200 ' "$wake_headers"; then
+                    case "$(cat "$wake_reply")" in
+                        live|text|audio|both|agent) stop_child "$mic"; mic=; break ;;
+                    esac
+                fi
+                sleep 0.1
+            done
+            wait "$task"
+            task=
+            stop_child "$mic"
+            mic=
+            if grep -q '^HTTP/1.1 200 ' "$wake_headers"; then
+                mode=$(cat "$wake_reply")
+                case "$mode" in
+                    live|text|audio|both|agent)
+                        printf 'wake-hit %s %s\n' "$wake_id" "$mode" >&3
+                        exit 0 ;;
+                esac
+            fi
+        fi
+        delay=$((wake_interval + interval_start - $(date +%s)))
     done
 }
 
@@ -72,48 +159,88 @@ voice_call() {
     fi
     curl -q --config "$assets/local.curl" --max-time 8 "$server/boot/$status" > /dev/null
 ) &
+boot=$!
 
 # The listener watches the directory, including log replacement when the
-# native service restarts. The pipe stays local to the speaker.
-"$assets/lx06-events" "$instructions" | (
-    session=
-    stop_call() {
-        if [ -n "$session" ]; then
-            kill "$session" 2>/dev/null || true
+# native service restarts. Only this controller starts microphone sessions.
+control=$(mktemp -d /tmp/lx06-control.XXXXXX) || exit 1
+mkfifo "$control/events" || exit 1
+exec 3<> "$control/events"
+"$assets/lx06-events" "$instructions" >&3 &
+events=$!
+session=
+wake=
+turn=0
+
+cleanup() {
+    trap - EXIT INT TERM
+    stop_child "$session"
+    stop_child "$wake"
+    stop_child "$events"
+    stop_child "$boot"
+    exec 3>&-
+    rm -f "$control/events"
+    rmdir "$control"
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM
+
+resume_wake() {
+    if [ -z "$wake" ]; then
+        turn=$((turn + 1))
+        listen_for_wake "$turn" &
+        wake=$!
+    fi
+}
+
+start_call() {
+    stop_child "$wake"
+    wake=
+    turn=$((turn + 1))
+    voice_call "$turn" "$1" &
+    session=$!
+}
+
+resume_wake
+while IFS= read -r event <&3; do
+    case "$event" in
+        "call-done $turn")
             wait "$session" 2>/dev/null || true
             session=
-        fi
-    }
-    trap stop_call EXIT
-
-    while IFS= read -r event; do
-        case "$event" in
-            *RecognizeResult*双子对话*) ;;
-            *) continue ;;
-        esac
-        printf '%s\n' "$event" | grep -Eq '"is_final"[[:space:]]*:[[:space:]]*true' || continue
-        if printf '%s\n' "$event" | grep -Eq '"text"[[:space:]]*:[[:space:]]*"结束双子对话(。|！)?"'; then
-            action=stop
-        elif printf '%s\n' "$event" | grep -Eq '"text"[[:space:]]*:[[:space:]]*"开始双子对话(。|！)?"'; then
-            action=start
-        else
-            continue
-        fi
-        # Match the upstream XiaoZhi/MiGPT interrupt, restricted to the two
-        # local controls. Do not mute the speaker or pause unrelated media.
-        if [ "$action" = stop ]; then
-            "$assistant" restart >/dev/null 2>&1 &
-            interrupt=$!
-            stop_call
-            wait "$interrupt" || true
-            sleep 1
-        else
-            "$assistant" restart >/dev/null 2>&1
-            if [ -z "$session" ] || ! kill -0 "$session" 2>/dev/null; then
+            resume_wake ;;
+        "wake-hit $turn "*)
+            mode=${event##* }
+            case "$mode" in
+                live|text|audio|both|agent)
+                    if [ -n "$wake" ] && [ -z "$session" ]; then
+                        # A hit already exits the listener. Sending TERM here
+                        # can interrupt its EXIT cleanup and leave a stale FIFO.
+                        wait "$wake" 2>/dev/null || true
+                        wake=
+                        start_call "$mode"
+                    fi ;;
+            esac ;;
+        *RecognizeResult*双子对话*)
+            printf '%s\n' "$event" | grep -Eq '"is_final"[[:space:]]*:[[:space:]]*true' || continue
+            # Restart native output only for the two explicit original controls.
+            if printf '%s\n' "$event" | grep -Eq '"text"[[:space:]]*:[[:space:]]*"结束双子对话(。|！)?"'; then
+                "$assistant" restart >/dev/null 2>&1 &
+                interrupt=$!
+                stop_child "$wake"
+                wake=
+                stop_child "$session"
+                session=
+                wait "$interrupt" || true
                 sleep 1
-                voice_call &
-                session=$!
-            fi
-        fi
-    done
-)
+                resume_wake
+            elif printf '%s\n' "$event" | grep -Eq '"text"[[:space:]]*:[[:space:]]*"开始双子对话(。|！)?"'; then
+                "$assistant" restart >/dev/null 2>&1
+                if [ -z "$session" ]; then
+                    stop_child "$wake"
+                    wake=
+                    sleep 1
+                    start_call default
+                fi
+            fi ;;
+    esac
+done

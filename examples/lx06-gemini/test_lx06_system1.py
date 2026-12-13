@@ -105,12 +105,15 @@ class System1Test(unittest.TestCase):
         image_size = 3 * slot.RECORD_SIZE + slot.backup.PAGE
         factory = synthetic_image(1, image_size)
         app = synthetic_image(2, image_size)
+        standby = synthetic_image(8, image_size)
         alternate = synthetic_image(3, slot.backup.PAGE)
         factory_path = root / "factory.img"
         app_path = build / "app.squashfs"
+        standby_path = build / "standby.squashfs"
         factory_data = factory.ljust(extent, b"\xff")
         factory_path.write_bytes(factory_data)
         app_path.write_bytes(app)
+        standby_path.write_bytes(standby)
 
         self.prior = [
             synthetic_image(marker, image_size).ljust(extent, b"\xff")
@@ -127,6 +130,8 @@ class System1Test(unittest.TestCase):
             (slot, "FACTORY_DIGEST", slot.digest(factory_data)),
             (slot, "APP_FILE", app_path),
             (slot, "APP_DIGEST", slot.digest(app)),
+            (slot, "STANDBY_FILE", standby_path),
+            (slot, "STANDBY_DIGEST", slot.digest(standby)),
             (slot, "OTHER_LENGTH", len(alternate)),
             (slot, "OTHER_DIGEST", slot.digest(alternate)),
             (slot, "PREVIOUS_SLOTS", {slot.digest(previous) for previous in self.prior}),
@@ -201,6 +206,52 @@ class System1Test(unittest.TestCase):
         with self.assertRaises(ValueError):
             slot.install_system1(None, b"not a valid image")
         self.assertEqual(self.peer.writes, 0)
+
+    def test_standby_upgrade_and_rollback_require_double_reads(self):
+        self.peer.current = self.peer.app
+        slot.verify_and_apply(None, "upgrade-standby")
+        self.assertEqual(self.peer.current, slot.standby_image(self.peer.span))
+        self.assertEqual((self.peer.writes, self.peer.readbacks), (1, 4))
+
+        slot.verify_and_apply(None, "upgrade-standby")
+        self.assertEqual((self.peer.writes, self.peer.readbacks), (1, 7))
+
+        slot.verify_and_apply(None, "rollback-standby")
+        self.assertEqual(self.peer.current, self.peer.app)
+        self.assertEqual((self.peer.writes, self.peer.readbacks), (2, 11))
+
+    def test_standby_operations_refuse_unverified_source(self):
+        standby = slot.standby_image(self.peer.span)
+        boundary = slot.RECORD_SIZE
+        self.peer.current = standby[:boundary] + self.peer.app[boundary:]
+        for mode in ("upgrade-standby", "rollback-standby"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "pinned source"):
+                slot.verify_and_apply(None, mode)
+        self.assertEqual(self.peer.writes, 0)
+
+    def test_standby_upgrade_refuses_inconsistent_source_reads(self):
+        self.peer.current = self.peer.app
+
+        def inconsistent_read(device, endpoint, name, length):
+            observed = self.peer.read(device, endpoint, name, length)
+            if name == "system1" and self.peer.readbacks == 2:
+                return b"x" + observed[1:]
+            return observed
+
+        with patch.object(slot.backup, "read_image", inconsistent_read):
+            with self.assertRaisesRegex(ValueError, "Repeated source reads differ"):
+                slot.verify_and_apply(None, "upgrade-standby")
+        self.assertEqual(self.peer.writes, 0)
+
+    def test_standby_pin_is_checked_before_usb(self):
+        argv = ["lx06_system1.py", "upgrade-standby"]
+        with patch.object(sys, "argv", argv), patch.object(slot.usb, "device_handle") as usb:
+            for pin, reason in (("", "No verified standby image"), (slot.APP_DIGEST, "separate pins"),
+                                ("0" * 64, "Pinned standby image verification failed")):
+                with self.subTest(pin=pin), patch.object(slot, "STANDBY_DIGEST", pin):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        slot.main()
+            usb.assert_not_called()
 
 
 if __name__ == "__main__":

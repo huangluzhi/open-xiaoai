@@ -40,7 +40,9 @@ elif role == "assistant":
 elif role == "arecord":
     assert "-D" in sys.argv and sys.argv[sys.argv.index("-D") + 1] == "noop"
     assert "S32_LE" in sys.argv and "16000" in sys.argv
-    while True:
+    duration = int(sys.argv[sys.argv.index("-d") + 1])
+    until = time.monotonic() + duration
+    while time.monotonic() < until:
         os.write(1, Path(os.environ["CAPTURE"]).read_bytes())
         time.sleep(0.020)
 elif role == "playback":
@@ -93,6 +95,9 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
         self.capture = self.folder / "capture.pcm"
         self.capture.write_bytes(CAPTURE)
         self.requests = []
+        self.wake_enabled = False
+        self.wake_mode = None
+        self.wake_upload = bytearray()
         self.upload = bytearray()
         self.connections = set()
         self.server_errors = []
@@ -114,12 +119,16 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
             "server": f"https://{HOST}:{port}",
             "assistant": str(self.folder / "bin" / "assistant"),
         }
+        if self._testMethodName.startswith("test_standby"):
+            overrides["wake_interval"] = "3"
         for index, line in enumerate(script):
             name = line.partition("=")[0]
             if name in overrides:
                 script[index] = f"{name}={shlex.quote(overrides.pop(name))}"
             elif "/tmp/lx06-call.XXXXXX" in line:
                 script[index] = line.replace("/tmp/lx06-call.XXXXXX", str(self.folder / "call.XXXXXX"))
+            elif "/tmp/lx06-control.XXXXXX" in line:
+                script[index] = line.replace("/tmp/lx06-control.XXXXXX", str(self.folder / "control.XXXXXX"))
             elif line.strip() == "sleep 45":
                 script[index] = "    sleep 0.1"
         self.assertEqual(overrides, {})
@@ -187,7 +196,7 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
                 writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + REPLY)
                 await writer.drain()
                 await reader.read()
-            elif method == b"PUT" and route == b"/audio/in":
+            elif method == b"PUT" and route in {b"/audio/in", b"/audio/in?mode=text"}:
                 self.assertIn(b"transfer-encoding: chunked", header.lower())
                 while size := int((await reader.readuntil(b"\r\n")).strip(), 16):
                     payload = await reader.readexactly(size)
@@ -196,6 +205,32 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await reader.readexactly(2), b"\r\n")
                 writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
                 await writer.drain()
+            elif method == b"GET" and route == b"/wake/enabled":
+                if self.wake_enabled:
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\non")
+                else:
+                    writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+            elif method == b"PUT" and route == b"/wake/in":
+                self.assertIn(b"transfer-encoding: chunked", header.lower())
+                self.assertNotIn(b"expect:", header.lower())
+                while size := int((await reader.readuntil(b"\r\n")).strip(), 16):
+                    payload = await reader.readexactly(size)
+                    self.assertEqual(await reader.readexactly(2), b"\r\n")
+                    if len(self.wake_upload) < len(CAPTURE):
+                        self.wake_upload.extend(payload[:len(CAPTURE) - len(self.wake_upload)])
+                    if self.wake_mode is not None:
+                        mode = self.wake_mode.encode("ascii")
+                        writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                                     + str(len(mode)).encode("ascii") + b"\r\n\r\n" + mode)
+                        await writer.drain()
+                        # Reply while capture is still running. The speaker
+                        # must close the capture promptly and start its call.
+                        await reader.read()
+                        break
+                else:
+                    writer.write(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    await writer.drain()
             else:
                 self.fail(f"Unexpected request {method!r} {route!r}")
         except (asyncio.IncompleteReadError, ConnectionError):
@@ -227,7 +262,11 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
                     self.fail((self.folder / "stderr.log").read_text(errors="replace"))
                 await asyncio.sleep(0.025)
 
-        await asyncio.wait_for(poll(), 7)
+        try:
+            await asyncio.wait_for(poll(), 7)
+        except asyncio.TimeoutError:
+            errors = (self.folder / "stderr.log").read_text(errors="replace")
+            self.fail(f"Timed out; requests={self.requests}; events={self.log()}; stderr={errors}")
 
     async def test_explicit_start_stop_and_mtls_audio(self):
         await asyncio.sleep(1.25)
@@ -311,6 +350,41 @@ class SpeakerLoopbackTest(unittest.IsolatedAsyncioTestCase):
             log.write('Result","is_final":true,"text":"结束双子对话"}\n')
         await self.wait_until(lambda: "close" in [role for role, _ in self.log()])
         self.assertEqual([role for role, _ in self.log()].count("assistant"), 2)
+        self.assertEqual(self.server_errors, [])
+
+    async def test_standby_disabled_then_early_hit(self):
+        await self.wait_until(lambda: (b"GET", b"/wake/enabled") in self.requests)
+        self.assertEqual([role for role, _ in self.log() if role == "arecord"], [])
+        self.assertNotIn((b"PUT", b"/wake/in"), self.requests)
+        self.wake_enabled = True
+        self.wake_mode = "text"
+        await self.wait_until(lambda: self.wake_upload == CAPTURE)
+        wake_started = asyncio.get_running_loop().time()
+        await self.wait_until(lambda: (b"PUT", b"/audio/in?mode=text") in self.requests)
+        self.assertLess(asyncio.get_running_loop().time() - wake_started, 1.5)
+        self.assertEqual(self.requests[-3:], [
+            (b"PUT", b"/wake/in"), (b"GET", b"/audio/out"), (b"PUT", b"/audio/in?mode=text"),
+        ])
+        capture_pids = [pid for role, pid in self.log() if role == "arecord"]
+        self.assertEqual(len(capture_pids), 2)
+        self.assertFalse(Path(f"/proc/{capture_pids[0]}").exists())
+        self.assertNotIn("assistant", [role for role, _ in self.log()])
+        self.wake_enabled = False
+        self.write_event("RecognizeResult", True, "结束双子对话")
+        await self.wait_until(lambda: "close" in [role for role, _ in self.log()])
+        await self.wait_until(lambda: self.requests.count((b"GET", b"/wake/enabled")) == 3)
+        self.assertEqual(self.requests.count((b"PUT", b"/wake/in")), 1)
+        self.assertEqual(self.server_errors, [])
+
+    async def test_standby_native_call_preempts_capture(self):
+        self.wake_enabled = True
+        await self.wait_until(lambda: self.wake_upload == CAPTURE)
+        self.write_event("RecognizeResult", True, "开始双子对话")
+        await self.wait_until(lambda: len(self.upload) == len(CAPTURE))
+        self.assertIn((b"PUT", b"/audio/in"), self.requests)
+        capture_pids = [pid for role, pid in self.log() if role == "arecord"]
+        self.assertEqual(len(capture_pids), 2)
+        self.assertFalse(Path(f"/proc/{capture_pids[0]}").exists())
         self.assertEqual(self.server_errors, [])
 
 
