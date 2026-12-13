@@ -214,9 +214,11 @@ function update(state) {
     local.assigned === "local" ? "音箱准备模型中" : local.assigned === "pc" ? "使用电脑识别" : "音箱待机识别已暂停") :
     state.poll ? "当前固件仅支持电脑识别" : "等待音箱上报状态";
   get("firmware").textContent = status + (local?.online && local.problem ? " · " + local.problem : "");
+  const lowMemory = local?.online && local.ram < 176 * 1024;
   get("resource").textContent = local?.online ?
     "音箱内存 " + Math.round(local.ram / 1024) + " MiB，当前可用 " + Math.floor(local.avail / 1024) +
-    " MiB。数据区可用 " + Math.floor(local.data / 1024) + " MiB。" : "";
+    " MiB。数据区可用 " + Math.floor(local.data / 1024) + " MiB。" +
+    (lowMemory ? "当前模型要求至少 176 MiB 总内存。请使用电脑识别，选择仅音箱会暂停直唤。" : "") : "";
   get("wakeHelp").textContent = state.active ? "当前会话中。先结束会话，等恢复待机后再说下一个唤醒词。" :
     state.waking || onSpeaker ? "直接说已保存的唤醒词，不用先喊「小爱同学」。" :
     "可在工作台选择「口令分流」，说「小爱同学，开始双子对话」，听到双音后说唤醒词，等短音再说内容。";
