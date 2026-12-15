@@ -1,4 +1,5 @@
 /.local/
+/tmp*/paired/
 /.venv/
 /backups/
 /build/
