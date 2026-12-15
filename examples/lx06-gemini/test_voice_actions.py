@@ -37,14 +37,20 @@ class VoiceActionsTests(unittest.TestCase):
             self.assertEqual(released.event.keyboard.flags, actions.KEYEVENTF_UNICODE | actions.KEYEVENTF_KEYUP)
         windows.open_clipboard.assert_not_called()
 
-    def test_refuses_same_high_integrity_and_more_privileged_windows(self):
+    def test_refuses_more_privileged_or_system_windows(self):
         windows = self.make_windows()
-        for levels in ((0x3000, 0x3000), (0x2100, 0x2000)):
+        for levels in ((0x3000, 0x2000), (0x2100, 0x2000), (0x4000, 0x4000)):
             with self.subTest(levels=levels):
                 windows.integrity_level.side_effect = levels
-                with self.assertRaisesRegex(RuntimeError, "高权限"):
+                with self.assertRaisesRegex(RuntimeError, "更高权限"):
                     actions.type_text("小爱")
         windows.send.assert_not_called()
+
+    def test_allows_matching_high_integrity_window(self):
+        windows = self.make_windows()
+        windows.integrity_level.side_effect = (0x3000, 0x3000)
+        actions.type_text("小爱")
+        self.assertEqual(windows.send.call_count, 1)
 
     def test_refuses_unknown_integrity(self):
         windows = self.make_windows()
@@ -116,6 +122,39 @@ class VoiceActionsTests(unittest.TestCase):
             self.assertNotIn(value, " ".join(command))
             self.assertEqual(run.call_args.kwargs["input"], value.encode("utf-8"))
             self.assertIn(str(actions.SAMPLE_RATE), command[-1])
+
+
+    def test_focused_window_falls_back_to_foreground_when_focus_is_zero(self):
+        windows = object.__new__(actions._Windows)
+        windows.foreground = Mock(return_value=101)
+
+        def get_proc(hwnd, pid_ptr):
+            if pid_ptr is not None:
+                ctypes.cast(pid_ptr, ctypes.POINTER(actions.wintypes.DWORD)).contents.value = 42
+            return 77
+
+        windows.window_process = Mock(side_effect=get_proc)
+
+        def fill_info(tid, ptr):
+            info = ctypes.cast(ptr, ctypes.POINTER(actions._GuiThreadInfo)).contents
+            info.focus = 0
+            return 1
+
+        windows.thread_info = Mock(side_effect=fill_info)
+        with patch.object(actions._Windows, "__init__", lambda self: None):
+            fg, focus, pid = actions._Windows.focused_window(windows)
+        self.assertEqual((fg, focus, pid), (101, 101, 42))
+
+    def test_synthesize_speech_prefers_neural_and_falls_back_to_sapi(self):
+        with patch.object(actions, "_neural_tts_pcm", return_value=b"\x01\x00" * 100) as neural, \
+                patch.object(actions, "synthesize") as sapi:
+            self.assertEqual(actions.synthesize_speech("你好"), b"\x01\x00" * 100)
+            neural.assert_called_once()
+            sapi.assert_not_called()
+        with patch.object(actions, "_neural_tts_pcm", side_effect=RuntimeError("offline")), \
+                patch.object(actions, "synthesize", return_value=b"\x02\x00" * 100) as sapi:
+            self.assertEqual(actions.synthesize_speech("你好"), b"\x02\x00" * 100)
+            sapi.assert_called_once_with("你好")
 
 
 if __name__ == "__main__":

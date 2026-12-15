@@ -16,6 +16,36 @@ RULES = [Rule(word=word, mode=mode) for word, mode in
 
 
 class WakeWordsTest(unittest.IsolatedAsyncioTestCase):
+    def test_repeated_and_joined_wake_words(self):
+        from keyword_audio import joined_rule
+        for text, hit, expected in [
+            ("小爱聊小爱聊小爱聊", "", "live"),
+            ("小爱既小爱记", "小爱记", "text"),
+            ("小艾听，小爱听", "", "audio"),
+            ("小艾陆小爱鹿", "小爱录", "both"),
+            ("小爱聊今天星期几", "小爱聊", "live"),
+            ("小 I 即明天八点开会", "小爱记", "text"),
+            ("小 Igy 今天阳光很好", "小爱记", "text"),
+            ("小爱听歌", "小爱听", None),
+            ("小艾听音乐", "小爱听", None),
+            ("小爱同学现在几点", "小爱听", None),
+            ("小爱记录一下", "小爱记", None),
+            ("小爱录音", "小爱录", None),
+            ("我要小爱聊今天星期几", "小爱聊", None),
+            ("小爱聊小爱记", "小爱聊", None),
+            ("小爱聊小爱停", "小爱聊", None),
+            ("小爱停", "小爱听", None),
+            ("小爱聊今天星期几", "", None),
+        ]:
+            with self.subTest(text=text, hit=hit):
+                result = joined_rule(text, hit, RULES)
+                self.assertEqual(result.mode if result else None, expected)
+
+    def test_stop_word_is_reserved(self):
+        for word in ("小爱停", "小艾停", "小爱婷"):
+            with self.assertRaises(ValueError):
+                Settings(rules=[Rule(word=word, mode="audio")])
+
     def test_silence_conflicts_and_stop_never_start_a_session(self):
         with patch("keyword_audio.SpotterStream") as stream, patch("keyword_audio.spotter"), \
                 patch("keyword_audio.keyword_lines", return_value=("test",)), patch("studio.Decoder") as decoder:
@@ -118,3 +148,9 @@ class WakeWordsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(match_rule("小二记一下", rules))
         with self.assertRaises(ValueError):
             Settings(rules=rules + [Rule(word="小二记", mode="live")])
+
+    def test_contracted_call_accepts_xia4_compression(self):
+        from keyword_audio import contracted_call
+        self.assertTrue(contracted_call("下路", "小爱录"))
+        self.assertFalse(contracted_call("下路", "小爱听"))
+        self.assertFalse(contracted_call("小停", "小爱听"))

@@ -1,10 +1,13 @@
 """Windows desktop actions for speaker transcripts and spoken replies."""
 
+import asyncio
 import ctypes
 from ctypes import wintypes
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import unicodedata
@@ -12,6 +15,7 @@ import unicodedata
 
 MAX_TEXT_LENGTH = 2000
 SAMPLE_RATE = 24000
+DEFAULT_NEURAL_VOICE = "zh-CN-XiaoxiaoNeural"
 KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_KEYUP = 0x0002
 INPUT_KEYBOARD = 1
@@ -142,12 +146,15 @@ class _Windows:
         foreground = self.foreground()
         thread_id = self.window_process(foreground, None) if foreground else 0
         info = _GuiThreadInfo(size=ctypes.sizeof(_GuiThreadInfo))
-        if not thread_id or not self.thread_info(thread_id, ctypes.byref(info)) or not info.focus:
+        if not thread_id or not self.thread_info(thread_id, ctypes.byref(info)):
+            raise RuntimeError("请先将光标放到希望输入文字的应用中。")
+        focus = info.focus or foreground
+        if not focus:
             raise RuntimeError("请先将光标放到希望输入文字的应用中。")
         process_id = wintypes.DWORD()
-        if not self.window_process(info.focus, ctypes.byref(process_id)) or not process_id.value:
+        if not self.window_process(focus, ctypes.byref(process_id)) or not process_id.value:
             raise RuntimeError("无法确认当前聚焦窗口所属进程。")
-        return foreground, info.focus, process_id.value
+        return foreground, focus, process_id.value
 
     def integrity_level(self, process_id):
         process = self.open_process(PROCESS_QUERY_LIMITED_INFORMATION, False, process_id)
@@ -211,8 +218,8 @@ def type_text(text):
         own_integrity = windows.integrity_level(os.getpid())
     except OSError as error:
         raise RuntimeError("无法确认聚焦窗口的权限，已取消输入。") from error
-    if target_integrity >= HIGH_INTEGRITY_RID or target_integrity > own_integrity:
-        raise RuntimeError("不向高权限窗口输入文字。")
+    if target_integrity > own_integrity or target_integrity > HIGH_INTEGRITY_RID:
+        raise RuntimeError("不向更高权限窗口输入文字。")
     if any(windows.key_state(key) & 0x8000 for key in MODIFIER_KEYS):
         raise RuntimeError("请松开键盘修饰键后再试。")
     if target != windows.focused_window():
@@ -309,3 +316,59 @@ def synthesize(text):
     if not audio or len(audio) % 2 or audio.startswith(b"RIFF"):
         raise RuntimeError("Windows 本地语音合成未返回有效的 PCM 音频。")
     return audio
+
+
+def _find_ffmpeg():
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    winget_link = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe"
+    return str(winget_link) if winget_link.is_file() else ""
+
+
+def _neural_tts_pcm(text, voice=DEFAULT_NEURAL_VOICE, timeout=8.0):
+    import edge_tts
+
+    ffmpeg = _find_ffmpeg()
+    if not ffmpeg:
+        raise RuntimeError("未找到 ffmpeg。")
+
+    async def collect():
+        chunks = bytearray()
+        async with asyncio.timeout(timeout):
+            comm = edge_tts.Communicate(text, voice)
+            async for item in comm.stream():
+                if item.get("type") == "audio":
+                    chunks.extend(item["data"])
+        return bytes(chunks)
+
+    mp3_bytes = asyncio.run(collect())
+    if not mp3_bytes:
+        raise RuntimeError("神经语音合成未返回音频。")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    process = subprocess.run(
+        [
+            ffmpeg, "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:0", "-f", "s16le", "-acodec", "pcm_s16le",
+            "-ar", str(SAMPLE_RATE), "-ac", "1", "pipe:1",
+        ],
+        input=mp3_bytes, capture_output=True, timeout=10,
+        creationflags=flags, check=False,
+    )
+    if process.returncode or not process.stdout or len(process.stdout) % 2:
+        raise RuntimeError("神经语音解码失败。")
+    return process.stdout
+
+
+def synthesize_speech(text, voice=DEFAULT_NEURAL_VOICE):
+    """Synthesize natural neural speech (24 kHz mono PCM), falling back to Windows SAPI."""
+    _validate_text(text)
+    try:
+        return _neural_tts_pcm(text, voice=voice)
+    except Exception as error:
+        # The service suppresses ordinary SDK warnings. Report the fallback
+        # without including reply text or upstream exception details.
+        logging.getLogger(__name__).error(
+            "Neural speech unavailable (%s); using Windows SAPI.", type(error).__name__
+        )
+        return synthesize(text)

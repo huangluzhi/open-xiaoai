@@ -8,11 +8,11 @@ const modes = {
   agent: ["外部助手", "本机转写后将文字发送到你配置的对话接口或 Webhook，可用 Windows 语音播报。", "M4 4h16v13H9l-5 4ZM8 9h8M8 13h5"],
   gate: ["口令分流", "上升双音后单独说一个已设置的唤醒词，听到短音后再说内容。等待口令时只做本机识别。", "M4 12h4c5 0 4-6 9-6h3m-3-3 3 3-3 3M8 12c5 0 4 6 9 6h3m-3-3 3 3-3 3"]
 };
-const fields = ["timeout", "model", "instruction", "voice", "device", "engine"];
-const toggles = ["standby", "record", "speak"];
+const fields = ["timeout", "idle_timeout", "model", "instruction", "voice", "device", "engine"];
+const toggles = ["standby", "voice_wake", "record", "speak"];
 const wave = get("wave");
 const points = Array(73).fill(0);
-let saved, selected, clearKey, latest, previewBlob, toastTimer;
+let saved, selected, clearKey, latest, previewBlob, toastTimer, lastDebugCount = -1, sampleAudioUrl;
 
 async function api(path, body, binary = false) {
   const raw = body instanceof ArrayBuffer;
@@ -41,10 +41,11 @@ function action(id, handler) {
 
 function navigate() {
   const name = location.hash.slice(1);
-  const section = ["desk", "wake", "routes", "models"].includes(name) ? name : "desk";
+  const section = ["desk", "wake", "routes", "models", "tasks"].includes(name) ? name : "desk";
   document.querySelectorAll("section").forEach(item => item.hidden = item.id !== section);
   document.querySelectorAll("nav a").forEach(item => item.classList.toggle("active", item.hash === "#" + section));
   window.scrollTo(0, 0);
+  if (section === "tasks") loadTasks();
 }
 window.onhashchange = navigate;
 document.querySelectorAll("[data-go]").forEach(button => button.onclick = () => location.hash = button.dataset.go);
@@ -138,7 +139,7 @@ function load(settings) {
   get("savebar").hidden = true;
 }
 document.querySelector("main").oninput = event => {
-  if (!["sample", "file"].includes(event.target.id)) dirty();
+  if (!["sample", "file", "profileDebug", "taskInput"].includes(event.target.id) && !event.target.closest("#debugSamples")) dirty();
 };
 action("cancel", () => load(saved));
 action("removeKey", () => {
@@ -166,6 +167,10 @@ action("save", async () => {
 });
 action("clear", () => api("clear", {}));
 action("stop", () => api("stop", {}));
+action("triggerNote", async () => {
+  const result = await api("trigger", {mode: "text", destination: "type", toggle: true});
+  notice(result.action === "stopped" ? "已停止小爱记" : "已触发小爱记，听到提示音后请说话");
+});
 action("copy", async () => {
   await navigator.clipboard.writeText(latest.lines.map(line => line.text).join("\n"));
   notice("已复制会话文字");
@@ -206,7 +211,7 @@ function update(state) {
   const local = state.device_wake;
   const onSpeaker = local?.online && local.assigned === "local" && local.state === "local";
   get("duration").textContent = new Date(state.seconds * 1000).toISOString().slice(14, 19);
-  get("activity").textContent = mode ? modes[mode][0] + "中" : onSpeaker ? "音箱监听唤醒词" :
+  get("activity").textContent = mode === "enroll" ? "个人校准中" : mode ? modes[mode][0] + "中" : onSpeaker ? "音箱监听唤醒词" :
     state.waking ? "电脑监听唤醒词" : "等待会话";
   if (mode === "text" && state.fallback) get("activity").textContent = "本地听写中 · 仅工作台";
   get("contact").textContent = state.last_contact ? "最近连接 " + state.last_contact : "本次启动后尚未连接";
@@ -226,6 +231,7 @@ function update(state) {
   get("gemini").classList.toggle("good", state.gemini);
   get("problem").textContent = state.asr ? state.problem : "本地识别不可用。请检查依赖、运行 install_asr.py 后重启。实时对话和纯音频仍可使用。";
   get("problem").hidden = state.asr && !state.problem;
+  if (state.profile) showProfile(state);
   if (!state.bridge) {
     get("activity").textContent = "等待音箱端口";
     get("contact").textContent = "可配置和试音";
@@ -235,6 +241,7 @@ function update(state) {
   get("level").textContent = state.level + "%";
   draw(state.level);
   get("stop").disabled = !mode;
+  get("triggerNote").textContent = mode ? "停止当前会话" : state.triggering ? "正在唤醒…" : "立即开始小爱记";
   get("copy").disabled = !state.lines.length;
   get("clear").disabled = !state.lines.length && !state.recorded && !state.partial;
   get("download").disabled = !state.recorded;
@@ -259,6 +266,193 @@ function update(state) {
   }
   latest = state;
 }
+
+function showProfile(state) {
+  const info = state.profile;
+  const training = state.active === "enroll";
+  get("profileState").textContent = training ? "跟读中" : info.preparing ? "准备中" :
+    info.armed ? "等待开始" : info.enabled ? "已启用" : info.saved ? "已停用" : "未校准";
+  get("profileState").classList.toggle("good", info.enabled);
+  const box = get("profileProgress");
+  box.hidden = !info.note && !info.report && !info.preparing;
+  box.textContent = training ? "第 " + info.step + " / " + info.total + " 个，听到短音后读「" + info.prompt + "」" :
+    info.preparing ? "正在生成本地跟读提示，请稍候" : info.note;
+  if (!training && !info.armed && info.report?.added?.length) {
+    box.textContent += "　通过验证的词：" + info.report.added.join("、");
+  }
+  get("profileArm").textContent = training ? "结束校准" : info.armed ? "取消等待" : "准备跟读校准";
+  get("profileArm").disabled = info.preparing || Boolean(state.active && !training);
+  get("profileToggle").hidden = get("profileDelete").hidden = !info.saved || training || info.armed;
+  get("profileToggle").textContent = info.enabled ? "停用模板" : "启用模板";
+  const count = info.debug_count || 0;
+  get("debugSamples").hidden = !count;
+  if (count !== lastDebugCount) {
+    lastDebugCount = count;
+    if (count > 0) loadSamples();
+    else get("sampleList").replaceChildren();
+  }
+}
+
+async function playSample(index, cut) {
+  const blob = await api("profile/sample/" + index + "/" + (cut ? "cut.wav" : "raw.wav"), undefined, true);
+  const player = get("samplePlayer");
+  if (sampleAudioUrl) URL.revokeObjectURL(sampleAudioUrl);
+  sampleAudioUrl = URL.createObjectURL(blob);
+  player.src = sampleAudioUrl;
+  await player.play();
+}
+
+function drawSampleWave(canvas, item) {
+  const bars = item.waveform || [];
+  const scale = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 300;
+  const h = 54;
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(scale, scale);
+  ctx.clearRect(0, 0, w, h);
+  const total = Math.max(1, item.total_frames || bars.length || 1);
+  if (item.end_frame > item.start_frame) {
+    const x1 = (item.start_frame / total) * w;
+    const x2 = (item.end_frame / total) * w;
+    ctx.fillStyle = "rgba(237, 97, 43, 0.16)";
+    ctx.fillRect(x1, 0, Math.max(2, x2 - x1), h);
+  }
+  const bw = w / Math.max(1, bars.length);
+  bars.forEach((v, idx) => {
+    const bh = Math.max(2, (v / 100) * (h - 6));
+    const framePos = (idx / Math.max(1, bars.length)) * total;
+    const inside = framePos >= item.start_frame && framePos <= item.end_frame;
+    ctx.fillStyle = inside ? "#ed612b" : "#b8b4a8";
+    ctx.fillRect(idx * bw + 0.5, (h - bh) / 2, Math.max(1.2, bw - 1), bh);
+  });
+}
+
+function renderSampleCard(item) {
+  const card = document.createElement("div");
+  card.className = "sample-card";
+  const head = document.createElement("div");
+  head.className = "row";
+  const title = document.createElement("strong");
+  title.textContent = "#" + String(item.index).padStart(2, "0") + " " + item.round + " · " + item.prompt;
+  const badge = document.createElement("span");
+  badge.className = "badge" + (item.valid ? " good" : "");
+  badge.textContent = item.valid ? "有效" : ("无效 · " + (item.reason || "未通过"));
+  head.append(title, badge);
+
+  const meta = document.createElement("div");
+  meta.className = "sample-meta";
+  meta.textContent = "识别: " + (item.asr_text || "（空）") + " ｜ 时长 " + item.voiced_ms + "ms ｜ SNR " + item.snr_db + "dB ｜ 峰值/底噪 " + item.peak_rms + "/" + item.floor_rms;
+
+  const canvas = document.createElement("canvas");
+  canvas.className = "sample-wave";
+
+  const controls = document.createElement("div");
+  controls.className = "sample-controls";
+  const playRaw = document.createElement("button");
+  playRaw.textContent = "听原声";
+  playRaw.onclick = () => playSample(item.index, false).catch(e => notice(e.message));
+  const playCut = document.createElement("button");
+  playCut.textContent = "听切分";
+  playCut.onclick = () => playSample(item.index, true).catch(e => notice(e.message));
+
+  const startIn = document.createElement("input");
+  startIn.type = "number";
+  startIn.min = 0;
+  startIn.max = Math.max(1, item.total_frames);
+  startIn.value = item.start_frame;
+  startIn.title = "起始帧 (每帧20ms)";
+  const endIn = document.createElement("input");
+  endIn.type = "number";
+  endIn.min = 1;
+  endIn.max = Math.max(1, item.total_frames);
+  endIn.value = item.end_frame;
+  endIn.title = "结束帧 (每帧20ms)";
+
+  const applyBtn = document.createElement("button");
+  applyBtn.textContent = "应用切分";
+  applyBtn.onclick = async () => {
+    try {
+      const updated = await api("profile/sample/" + item.index + "/trim", {
+        start_frame: Number(startIn.value),
+        end_frame: Number(endIn.value)
+      });
+      card.replaceWith(renderSampleCard(updated));
+      notice("已更新样本 #" + item.index);
+    } catch (e) { notice(e.message); }
+  };
+
+  const resetBtn = document.createElement("button");
+  resetBtn.textContent = "重置自动";
+  resetBtn.onclick = async () => {
+    try {
+      const updated = await api("profile/sample/" + item.index + "/trim", {reset: true});
+      card.replaceWith(renderSampleCard(updated));
+      notice("已重置样本 #" + item.index);
+    } catch (e) { notice(e.message); }
+  };
+
+  controls.append(playRaw, playCut, startIn, endIn, applyBtn, resetBtn);
+  card.append(head, meta, canvas, controls);
+  requestAnimationFrame(() => drawSampleWave(canvas, item));
+  return card;
+}
+
+async function loadSamples() {
+  try {
+    const data = await api("profile/samples");
+    const list = get("sampleList");
+    list.replaceChildren();
+    const validCount = (data.samples || []).filter(s => s.valid).length;
+    get("debugSummary").textContent = "已暂存 " + (data.count || 0) + " 条校准录音（有效 " + validCount + " 条）。可试听原声、调整切分帧范围后重新生成模板。";
+    for (const item of (data.samples || [])) {
+      list.append(renderSampleCard(item));
+    }
+  } catch (e) { notice(e.message); }
+}
+
+action("reevaluateSamples", async () => {
+  const statusData = await api("profile/reevaluate", {});
+  latest.profile = statusData;
+  showProfile(latest);
+  await loadSamples();
+  notice(statusData.note || "已重新评估样本");
+});
+action("clearDebugSamples", async () => {
+  if (!confirm("确定清空本机暂存的调试录音吗？")) return;
+  const statusData = await api("profile/clear-debug", {});
+  latest.profile = statusData;
+  showProfile(latest);
+  notice("已清空调试录音");
+});
+
+async function profileAction(operation, body = {}) {
+  get("profileArm").disabled = true;
+  try {
+    const profile = await api("profile/" + operation, body);
+    latest.profile = profile;
+    showProfile(latest);
+  } finally {
+    get("profileArm").disabled = false;
+  }
+}
+action("profileArm", async () => {
+  if (latest.active === "enroll") return api("stop", {});
+  if (latest.profile.armed) return profileAction("cancel");
+  if (!get("savebar").hidden) throw new Error("请先保存设置");
+  const debug = get("profileDebug").checked;
+  const msg = debug
+    ? "校准约 75 秒，需听到提示后跟读。本次将暂存 22 条录音在本机用于排查，排查完可随时清空。确认后请等待后台显示已就绪。"
+    : "校准约 75 秒，需听到提示后跟读。仅将通过验证的发音模板加密保存在本机。确认后请等待后台显示已就绪。";
+  if (confirm(msg)) {
+    await profileAction("arm", {debug});
+  }
+});
+action("profileToggle", () => profileAction(latest.profile.enabled ? "disable" : "enable"));
+action("profileDelete", () => {
+  if (confirm("确定永久删除本机保存的个人发音模板吗？")) return profileAction("delete");
+});
 async function refresh() {
   try {
     if (!saved) {
@@ -274,6 +468,7 @@ async function refresh() {
     update(await api("state"));
     get("health").classList.add("good");
     get("health").textContent = "本机服务运行中";
+    if (location.hash === "#tasks") await loadTasks();
   } catch (error) {
     get("health").classList.remove("good");
     get("health").textContent = "本机服务断开";
@@ -295,6 +490,7 @@ async function verify(blob, output) {
     const result = await api("test", pcm.buffer);
     const label = result.mode ? "命中「" + result.word + "」 → " + modes[result.mode][0] : "未匹配已保存的唤醒词";
     output.textContent = (decoded.duration > 10 ? "前 10 秒 · " : "") + (result.text || "未听清") + "　/　" + label;
+    if (location.hash === "#tasks") await loadTasks();
   } catch (error) {
     output.textContent = "试音失败，请检查音频格式和本机服务";
   }
@@ -316,6 +512,7 @@ action("mic", async () => {
       verify(new Blob(chunks, {type:recorder.mimeType}), get("result"));
     };
     recorder.start();
+    if (location.hash === "#tasks") await loadTasks();
   } catch (error) {
     stream.getTracks().forEach(track => track.stop());
     throw error;
@@ -340,3 +537,109 @@ action("say", async () => {
   } finally { get("say").disabled = false; }
 });
 action("check", () => verify(previewBlob, get("previewResult")));
+
+const TASK_STATUS = {
+  clarifying: ["澄清中", ""],
+  running: ["执行中", ""],
+  done: ["已完成", "good"],
+  failed: ["失败", ""],
+  cancelled: ["已取消", ""]
+};
+const TASK_SCALE = {small: "小型", medium: "中型", large: "大型"};
+
+function renderTaskCard(task) {
+  const card = document.createElement("div");
+  card.className = "task-card";
+  const head = document.createElement("div");
+  head.className = "row";
+  const left = document.createElement("div");
+  left.innerHTML = "";
+  const title = document.createElement("strong");
+  title.textContent = task.title || "电脑助手任务";
+  const meta = document.createElement("span");
+  meta.className = "task-meta";
+  meta.textContent = " #" + task.id + " · " + (TASK_SCALE[task.scale] || task.scale) + (task.tier ? " · " + task.tier : "") + (task.elapsed_ms ? " · " + (task.elapsed_ms / 1000).toFixed(2) + "s" : "");
+  left.append(title, meta);
+
+  const [stLabel, stCls] = TASK_STATUS[task.status] || [task.status, ""];
+  const badge = document.createElement("span");
+  badge.className = "badge" + (stCls ? " " + stCls : "");
+  badge.textContent = stLabel;
+  head.append(left, badge);
+  card.append(head);
+
+  if (task.brief) {
+    const brief = document.createElement("div");
+    brief.className = "task-block";
+    brief.textContent = "交办内容：" + task.brief;
+    card.append(brief);
+  }
+  const resultText = task.result_full || task.result_speech;
+  if (resultText) {
+    const resBox = document.createElement("div");
+    resBox.className = "task-result";
+    resBox.textContent = resultText;
+    card.append(resBox);
+    const btns = document.createElement("div");
+    btns.className = "sample-controls";
+    const speakBtn = document.createElement("button");
+    speakBtn.textContent = "音箱播报";
+    speakBtn.onclick = () => api("announce", {text: task.result_speech || resultText}).then(() => notice("已发送音箱播报")).catch(e => notice(e.message));
+    const copyBtn = document.createElement("button");
+    copyBtn.textContent = "复制结果";
+    copyBtn.onclick = () => navigator.clipboard.writeText(resultText).then(() => notice("已复制结果"));
+    btns.append(speakBtn, copyBtn);
+    card.append(btns);
+  }
+  const details = document.createElement("details");
+  details.className = "aliases";
+  const summary = document.createElement("summary");
+  summary.textContent = "澄清与流转记录（" + (task.dialogue?.length || 0) + " 轮对话 · " + (task.created_at || "") + "）";
+  const log = document.createElement("pre");
+  log.className = "task-log";
+  const lines = [];
+  for (const d of (task.dialogue || [])) {
+    lines.push("[" + d.time + "] " + (d.role === "user" ? "你" : "助手") + "：" + d.text);
+  }
+  for (const ev of (task.events || [])) {
+    lines.push(ev);
+  }
+  log.textContent = lines.join("\n") || "暂无记录";
+  details.append(summary, log);
+  card.append(details);
+  return card;
+}
+
+async function loadTasks() {
+  try {
+    const data = await api("tasks");
+    const list = get("taskList");
+    const items = data.tasks || [];
+    const running = items.filter(t => t.status === "running" || t.status === "clarifying").length;
+    get("taskSummary").textContent = items.length ? ("共 " + items.length + " 条交办记录" + (running ? "（" + running + " 条进行中）" : "")) : "暂无交办任务记录。对音箱说「小爱帮」或使用上方输入框即可开始。";
+    list.replaceChildren(...items.map(renderTaskCard));
+  } catch (e) { notice(e.message); }
+}
+
+action("refreshTasks", loadTasks);
+action("clearTasks", async () => {
+  await api("tasks/clear", {});
+  await loadTasks();
+  notice("已清空已完成记录");
+});
+action("taskSend", async () => {
+  const input = get("taskInput");
+  const text = input.value.trim();
+  if (!text) return;
+  get("taskSend").disabled = true;
+  try {
+    const res = await api("tasks/ask", {text});
+    get("taskReply").hidden = false;
+    get("taskReply").textContent = "助手回复：" + (res.reply || "");
+    input.value = "";
+    await loadTasks();
+  } finally { get("taskSend").disabled = false; }
+});
+get("taskInput").addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); get("taskSend").click(); }
+});

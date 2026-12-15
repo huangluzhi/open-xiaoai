@@ -147,7 +147,7 @@ class DeviceWake:
         if settings_changed:
             self.reset_failure()
         self.problem = ""
-        if not settings.standby:
+        if not settings.standby or getattr(getattr(self.studio, "profile", None), "armed", False):
             self.assigned = "off"
         elif settings.engine == "pc":
             self.assigned = self._fallback(settings)

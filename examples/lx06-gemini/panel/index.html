@@ -12,7 +12,7 @@
   <div class="bar">
     <a class="brand" href="#desk"><span class="logo"><i></i><i></i><i></i><i></i><i></i></span>小爱声台</a>
     <nav>
-      <a href="#desk">工作台</a><a href="#wake">唤醒词</a><a href="#routes">输入与输出</a><a href="#models">模型与联动</a>
+      <a href="#desk">工作台</a><a href="#wake">唤醒词</a><a href="#routes">输入与输出</a><a href="#models">模型与联动</a><a href="#tasks">任务记录</a>
     </nav>
     <span id="health" class="badge">正在连接</span>
   </div>
@@ -59,7 +59,7 @@
       </article>
       <article>
         <div class="row"><h2>启动模式</h2><button class="link" data-go="routes">输出设置 ↗</button></div>
-        <p>说「小爱同学，开始双子对话」，听到上升双音后使用。</p>
+        <p>说「小爱同学，开始双子对话」进入所选模式。直接说「小爱停」退出。</p>
         <div id="modes"></div>
         <div class="note" id="modeHelp"></div>
       </article>
@@ -71,7 +71,7 @@
       <div class="row"><h3>会话文字</h3><button class="link" id="clear">清空</button></div>
       <div id="lines" aria-live="polite"></div>
       <p class="retention">仅保留本次输入，结束 10 分钟后清空。</p>
-      <div class="buttons"><button id="copy">复制文字</button><button id="download">下载 WAV</button><button id="stop">结束会话</button></div>
+      <div class="buttons"><button id="triggerNote" class="primary">立即开始小爱记</button><button id="copy">复制文字</button><button id="download">下载 WAV</button><button id="stop">结束会话</button></div>
     </article>
   </div>
   <article class="test">
@@ -85,17 +85,30 @@
   <div class="layout">
     <article>
       <div class="row"><h2>按口令选择模式</h2><button id="add">＋ 添加口令</button></div>
-      <p>单独说一个词，停顿片刻。三字及以上中文口令可识别同音同调的写法。请给不同模式设置读音不同的词。</p>
+      <p>支持连喊同一个唤醒词。三个字以上的中文口令可匹配同音同调的写法。请给不同模式设置读音不同的词。</p>
       <div id="rules"></div>
       <button class="link" data-go="desk">去工作台试读 →</button>
     </article>
     <div class="stack">
+      <article>
+        <div class="row"><h2>个人发音</h2><span class="badge" id="profileState">未校准</span></div>
+        <p id="profileHelp">按自然语速跟读四轮，再读六个近音词。只在配对电脑上加密保存匹配特征，不保存原始录音或上传。</p>
+        <div id="profileProgress" class="note" hidden></div>
+        <label class="row"><strong>暂存本次校准录音用于排查</strong><input type="checkbox" id="profileDebug" checked></label>
+        <div class="buttons">
+          <button id="profileArm">准备跟读校准</button>
+          <button id="profileToggle" hidden>停用模板</button>
+          <button id="profileDelete" hidden>删除模板</button>
+        </div>
+      </article>
       <article><h2>怎么唤醒</h2>
         <p id="wakeHelp"></p>
-        <p>听到上升双音后再说内容。说「小爱同学，结束双子对话」退出。</p>
+        <p>听到上升双音后再说内容。双音前说的话只用于识别唤醒词，不带入对话或听写。</p>
+        <div class="note">所有模式直接说 <strong>「小爱停」</strong> 退出。听到下降双音，即已结束。</div>
       </article>
       <article>
         <label class="row"><strong>待机直接唤醒</strong><input type="checkbox" id="standby"></label>
+        <label class="row"><strong>启用语音唤醒词识别</strong><input type="checkbox" id="voice_wake"></label>
         <label class="field">待机声音在哪里识别<select id="engine">
           <option value="pc">电脑识别</option>
           <option value="auto">音箱优先，必要时切回电脑</option>
@@ -107,6 +120,17 @@
       </article>
     </div>
   </div>
+  <article id="debugSamples" class="debug-samples" hidden>
+    <div class="row">
+      <div><h2>校准样本排查</h2><p id="debugSummary">已暂存本次校准的 22 条录音与切分结果，仅保存在本机。</p></div>
+      <div class="buttons">
+        <button id="reevaluateSamples" class="primary">用当前样本重新生成模板</button>
+        <button id="clearDebugSamples">清空调试录音</button>
+      </div>
+    </div>
+    <audio id="samplePlayer" hidden></audio>
+    <div id="sampleList" class="sample-grid"></div>
+  </article>
 </section>
 <section id="routes" hidden>
   <h1>输入与输出</h1>
@@ -122,7 +146,9 @@
       <article>
         <h2>会话时长</h2>
         <label class="field">自动结束时间（秒）<input type="number" min="10" max="90" id="timeout"></label>
-        <p>可设 10 至 90 秒，音箱本身限制单次最多 90 秒。</p>
+        <p>可设 10 至 90 秒。设为 90 秒且使用电脑待机识别时，小爱聊在接近上限仍有回复播放会自动续接，提示音后重新开麦。较短时限保持原样。</p>
+        <label class="field">静默自动停止（秒，0 为不限）<input type="number" min="0" max="90" id="idle_timeout"></label>
+        <p>听写类会话连续无人说话达到该时间后自动结束。</p>
       </article>
     </div>
     <div class="stack">
@@ -139,6 +165,17 @@
       </article>
     </div>
   </div>
+  <article id="debugSamples" class="debug-samples" hidden>
+    <div class="row">
+      <div><h2>校准样本排查</h2><p id="debugSummary">已暂存本次校准的 22 条录音与切分结果，仅保存在本机。</p></div>
+      <div class="buttons">
+        <button id="reevaluateSamples" class="primary">用当前样本重新生成模板</button>
+        <button id="clearDebugSamples">清空调试录音</button>
+      </div>
+    </div>
+    <audio id="samplePlayer" hidden></audio>
+    <div id="sampleList" class="sample-grid"></div>
+  </article>
 </section>
 <section id="models" hidden>
   <h1>模型与联动</h1>
@@ -175,6 +212,28 @@
       <p>等待回复和播报期间暂停识别。最多朗读前 300 字。</p>
     </article>
   </div>
+</section>
+<section id="tasks" hidden>
+  <h1>电脑助手任务记录</h1>
+  <article>
+    <div class="row">
+      <div>
+        <h2>快速测试与交办</h2>
+        <p>由快速模型分诊并澄清模糊需求，复杂或本机操作交办给后台模型执行，完成后主动播报。</p>
+      </div>
+      <div class="buttons">
+        <button id="refreshTasks">刷新</button>
+        <button id="clearTasks">清空已完成</button>
+      </div>
+    </div>
+    <div class="task-ask">
+      <input id="taskInput" maxlength="300" placeholder="输入语音指令测试，例如：12乘以13等于多少 / 帮我查C盘空间 / 帮我整理文件">
+      <button id="taskSend" class="primary">发送指令</button>
+    </div>
+    <div id="taskReply" class="note" hidden></div>
+    <div id="taskSummary" class="note">正在加载任务记录…</div>
+    <div id="taskList" class="task-list"></div>
+  </article>
 </section>
 </main>
 <div id="savebar" hidden><span>更改尚未保存</span><button id="cancel">撤销</button><button class="primary" id="save">保存设置</button></div>

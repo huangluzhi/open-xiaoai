@@ -4,6 +4,7 @@ from contextlib import suppress
 from http import HTTPStatus
 import json
 from pathlib import Path
+import re
 
 import h11
 from pydantic import ValidationError
@@ -11,7 +12,7 @@ from pydantic import ValidationError
 from keyword_audio import test_audio
 from studio import wav_bytes
 from virtual_mic import devices
-from voice_actions import synthesize
+from voice_actions import synthesize, synthesize_speech
 
 ASSETS = Path(__file__).resolve().parent / "panel"
 STATIC = {
@@ -114,9 +115,144 @@ class Dashboard:
         elif method == b"POST" and path == b"/api/stop":
             studio.stop()
             respond(writer, 200, {})
+        elif method == b"POST" and path == b"/api/trigger":
+            payload = json.loads(data) if data else {}
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid trigger payload")
+            mode = payload.get("mode", "text")
+            destination = payload.get("destination")
+            toggle = bool(payload.get("toggle", False))
+            if toggle and studio.active:
+                same_mode = (studio.active == mode) or (mode == "text" and studio.active in ("text", "both"))
+                if same_mode:
+                    studio.stop()
+                    respond(writer, 200, {"action": "stopped"})
+                    return
+                busy = {
+                    "agent": "小爱帮运行中，暂不可用",
+                    "live": "小爱聊对话中，暂不可用",
+                    "audio": "音箱播报中，暂不可用" if studio.active_announce else "音频输入中，暂不可用",
+                    "enroll": "个人校准中，暂不可用",
+                }.get(studio.active, "其他模式运行中，暂不可用")
+                respond(writer, 409, {"error": busy})
+                return
+            try:
+                result = studio.trigger(mode, destination)
+            except ValueError as error:
+                message = str(error)
+                status = 409 if ("进行中" in message or "校准" in message) else 400
+                respond(writer, status, {"error": message})
+                return
+            respond(writer, 200, {"action": "triggered", **result})
+        elif method == b"POST" and path == b"/api/announce":
+            payload = json.loads(data) if data else {}
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid announce payload")
+            try:
+                result = studio.announce(payload.get("text", ""))
+            except ValueError as error:
+                respond(writer, 400, {"error": str(error)})
+                return
+            respond(writer, 200, result)
+        elif method == b"GET" and path == b"/api/tasks":
+            from agent_bridge import TaskStore
+            respond(writer, 200, {"tasks": TaskStore().list_tasks()})
+        elif method == b"POST" and path == b"/api/tasks/clear":
+            from agent_bridge import TaskStore
+            respond(writer, 200, {"tasks": TaskStore().clear_finished()})
+        elif method == b"POST" and path == b"/api/tasks/ask":
+            from urllib.request import ProxyHandler, Request, build_opener
+            from agent_bridge import BRIDGE_PORT
+            from install_asr import ROOT
+            from integrations import _dpapi
+            payload = json.loads(data) if data else {}
+            text = (payload.get("text", "") if isinstance(payload, dict) else "").strip()
+            if not text:
+                respond(writer, 400, {"error": "请输入指令内容"})
+                return
+            token_file = ROOT / "bridge-token.dpapi"
+            token = _dpapi(token_file.read_bytes(), False).decode("ascii") if token_file.is_file() else ""
+
+            def forward():
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                if token:
+                    headers["Authorization"] = "Bearer " + token
+                req = Request(
+                    f"http://127.0.0.1:{BRIDGE_PORT}/webhook",
+                    data=json.dumps({"text": text}, ensure_ascii=False).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                opener = build_opener(ProxyHandler({}))
+                with opener.open(req, timeout=12) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            result = await asyncio.to_thread(forward)
+            respond(writer, 200, result)
         elif method == b"POST" and path == b"/api/clear":
             studio.clear()
             respond(writer, 200, {})
+        elif method == b"GET" and path == b"/api/profile/samples":
+            respond(writer, 200, studio.profile.get_samples())
+        elif method == b"GET" and (sample_match := re.fullmatch(rb"/api/profile/sample/(\d+)/(raw|cut)\.wav", path)):
+            index = int(sample_match.group(1))
+            cut = sample_match.group(2) == b"cut"
+            try:
+                wav = await asyncio.to_thread(studio.profile.sample_wav, index, cut)
+            except FileNotFoundError:
+                respond(writer, 404, {"error": "未找到样本录音"})
+                return
+            except ValueError as error:
+                respond(writer, 400, {"error": str(error)})
+                return
+            respond(writer, 200, wav, "audio/wav")
+        elif method == b"POST" and (trim_match := re.fullmatch(rb"/api/profile/sample/(\d+)/trim", path)):
+            if studio.active or studio.profile.preparing:
+                respond(writer, 409, {"error": "请先结束当前会话或等待准备完成"})
+                return
+            index = int(trim_match.group(1))
+            payload = json.loads(data) if data else {}
+            try:
+                entry = await asyncio.to_thread(
+                    studio.profile.trim_sample,
+                    index,
+                    payload.get("start_frame"),
+                    payload.get("end_frame"),
+                    bool(payload.get("reset", False)),
+                )
+            except FileNotFoundError:
+                respond(writer, 404, {"error": "未找到样本录音"})
+                return
+            except ValueError as error:
+                respond(writer, 400, {"error": str(error)})
+                return
+            respond(writer, 200, entry)
+        elif method == b"POST" and path.startswith(b"/api/profile/"):
+            action = path.removeprefix(b"/api/profile/").decode("ascii")
+            if studio.active or studio.profile.preparing:
+                respond(writer, 409, {"error": "请先结束当前会话或等待准备完成"})
+                return
+            try:
+                if action == "arm":
+                    payload = json.loads(data) if data else {}
+                    debug = bool(payload.get("debug", False)) if isinstance(payload, dict) else False
+                    await studio.profile.arm(studio, synthesize, debug=debug)
+                elif action == "reevaluate":
+                    status_data = await asyncio.to_thread(studio.profile.reevaluate, studio.settings.rules)
+                    studio.pending = None
+                    studio.reset_wake()
+                    respond(writer, 200, status_data)
+                    return
+                elif action == "clear-debug":
+                    studio.profile.clear_debug()
+                else:
+                    studio.profile.update(action, studio.settings.rules)
+            except ValueError as error:
+                respond(writer, 400, {"error": str(error)})
+                return
+            studio.pending = None
+            studio.reset_wake()
+            respond(writer, 200, studio.profile.status(studio.settings.rules))
         elif method == b"POST" and path in (b"/api/test", b"/api/say"):
             if self.testing.locked():
                 respond(writer, 409, {"error": "请等待上一项测试结束"})
@@ -132,7 +268,7 @@ class Dashboard:
                     text = json.loads(data)["text"]
                     if not isinstance(text, str) or not 1 <= len(text.strip()) <= 160:
                         raise ValueError("Invalid preview")
-                    raw = await asyncio.to_thread(synthesize, text)
+                    raw = await asyncio.to_thread(synthesize_speech, text)
                     respond(writer, 200, wav_bytes(raw, 24000), "audio/wav")
         else:
             respond(writer, 404, {"error": "未找到内容"})

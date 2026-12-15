@@ -1,5 +1,5 @@
 [CmdletBinding(SupportsShouldProcess)]
-param([switch]$Uninstall)
+param([switch]$Uninstall, [switch]$Elevated)
 
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -28,7 +28,8 @@ $powerShell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0
 $actionArguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Mode serve -WaitForPort -AutoStart' -f $launcher
 $action = New-ScheduledTaskAction -Execute $powerShell -WorkingDirectory $PSScriptRoot -Argument $actionArguments
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userSid
-$principal = New-ScheduledTaskPrincipal -UserId $userSid -LogonType Interactive -RunLevel Limited
+$runLevel = if ($Elevated) { 'Highest' } else { 'Limited' }
+$principal = New-ScheduledTaskPrincipal -UserId $userSid -LogonType Interactive -RunLevel $runLevel
 $settingsOptions = @{
     # Normal priority keeps the 15-second microphone stream responsive
     # under memory pressure. The scheduler default runs below normal.

@@ -131,15 +131,24 @@ class StudioTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(server.close)
         panel.port = server.sockets[0].getsockname()[1]
 
-        async def connect(path, headers):
+        async def connect(path, headers, method="GET", body=b""):
             reader, writer = await asyncio.open_connection(HOST, panel.port)
             self.addCleanup(writer.close)
-            writer.write(f"GET /api/{path} HTTP/1.1\r\nHost: {HOST}:{panel.port}\r\n{headers}\r\n".encode())
+            extra = f"Content-Length: {len(body)}\r\n" if body else ""
+            writer.write(f"{method} /api/{path} HTTP/1.1\r\nHost: {HOST}:{panel.port}\r\n{headers}{extra}\r\n".encode() + body)
             return reader, await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
 
         for headers in ("", "X-LX06: 1\r\nOrigin: https://other.test\r\n"):
             _, response = await connect("config", headers)
             self.assertIn(b"403", response)
+        _, response = await connect("trigger", "", method="POST", body=b"{}")
+        self.assertIn(b"403", response)
+        self.studio.settings = Settings(standby=True, voice_wake=False)
+        self.studio.poll_time = 1e18
+        reader, response = await connect("trigger", "X-LX06: 1\r\n", method="POST",
+                                          body=b'{"mode":"text","destination":"type","toggle":true}')
+        self.assertIn(b"200", response)
+        self.assertEqual(json.loads(await reader.read())["action"], "triggered")
         reader, response = await connect("state", "X-LX06: 1\r\n")
         self.assertIn(b"200", response)
         self.assertEqual(json.loads(await reader.read())["recorded"], 0)
@@ -149,6 +158,82 @@ class StudioTest(unittest.IsolatedAsyncioTestCase):
         await self.studio.run(samples(bytes(640)), discard)
         self.assertEqual(await asyncio.wait_for(reader.readexactly(640), 2), bytes(640))
         self.assertEqual(self.studio.recording, b"")
+
+    async def test_manual_trigger_wakes_standby_without_voice_and_types(self):
+        self.studio.settings = Settings(standby=True, voice_wake=False, destination="screen")
+        self.studio.poll_time = 1e18
+
+        async def infinite_frames():
+            while True:
+                yield bytes(640)
+                await asyncio.sleep(0.02)
+
+        task = asyncio.create_task(self.studio.standby(infinite_frames()))
+        await asyncio.sleep(0.05)
+        self.studio.trigger("text", "type")
+        mode = await asyncio.wait_for(task, 2)
+        self.assertEqual(mode, "text")
+        with patch("studio.Decoder") as decoder, patch("studio.type_text") as send:
+            decoder.return_value.feed.side_effect = [("快捷键测试", True), ("", True)]
+            await self.studio.run(samples(bytes(640)), discard, mode="text")
+            send.assert_called_once_with("快捷键测试")
+
+    async def test_silence_idle_timeout_auto_stops(self):
+        self.studio.settings = Settings(mode="text", destination="type", idle_timeout=6)
+        fed = 0
+
+        def fake_clock():
+            return 0.0 if fed < 2 else 7.0
+
+        def fake_feed(_frame, *, finish=False):
+            nonlocal fed
+            fed += 1
+            return ("先说一句", True) if fed == 1 else ("", finish)
+
+        with patch("studio.Decoder") as decoder, patch("studio.type_text") as send, \
+                patch("studio.time.monotonic", side_effect=fake_clock):
+            decoder.return_value.feed.side_effect = fake_feed
+            await self.studio.run(samples(bytes(640 * 10)), discard)
+            self.assertTrue(self.studio.voice_stopped)
+            self.assertLess(fed, 10)
+            send.assert_called_once_with("先说一句")
+
+    async def test_proactive_announce_wakes_standby_and_plays_tts(self):
+        self.studio.settings = Settings(standby=True, voice_wake=False)
+        self.studio.poll_time = 1e18
+        play = AsyncMock()
+        queue = asyncio.Queue()
+        self.studio.listeners.add(queue)
+        res = self.studio.announce("系统已是最新版本。")
+        self.assertEqual(res, {"queued": True, "triggered": True})
+        mode = await asyncio.wait_for(self.studio.standby(samples(bytes(640))), 2)
+        self.assertEqual(mode, "audio")
+        with patch("studio.synthesize", return_value=b"\x01\x00" * 120) as tts:
+            await self.studio.run(samples(bytes(640)), play, mode="audio")
+            tts.assert_called_once_with("系统已是最新版本。")
+        play.assert_awaited_once_with(b"\x01\x00" * 120)
+        self.assertTrue(self.studio.voice_stopped)
+        self.assertTrue(queue.empty())
+
+    async def test_trigger_text_refuses_while_agent_active(self):
+        panel = Dashboard(self.studio, HOST)
+        server = await asyncio.start_server(panel.handle, HOST, 0)
+        self.addCleanup(server.close)
+        port = server.sockets[0].getsockname()[1]
+        panel.port = port
+        self.studio.active = "agent"
+        reader, writer = await asyncio.open_connection(HOST, port)
+        self.addCleanup(writer.close)
+        body = b'{"mode":"text","destination":"type","toggle":true}'
+        writer.write(
+            f"POST /api/trigger HTTP/1.1\r\nHost: {HOST}:{port}\r\nX-LX06: 1\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+        )
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        payload = json.loads((await asyncio.wait_for(reader.read(), 3)).decode("utf-8"))
+        self.assertIn(b"409", head)
+        self.assertIn("小爱帮运行中", payload["error"])
+        self.assertEqual(self.studio.active, "agent")
 
 
 @unittest.skipUnless(os.name == "nt" and (MODEL / "tokens.txt").exists(),
@@ -163,6 +248,8 @@ class PairedRecognitionTest(unittest.IsolatedAsyncioTestCase):
 
         cls.keyword = say("你好小智")
         cls.message = say("今天阳光很好")
+        cls.connected = say("小爱记明天早上八点开会")
+        cls.stop = say("小爱停")
 
     async def asyncSetUp(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -213,6 +300,26 @@ class PairedRecognitionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(normalized(self.studio.lines[0]["text"]), "今天阳光很好")
         with self.assertRaises(ValueError):
             self.studio.select("both")
+
+    async def test_joined_wake_only_delivers_post_tone_audio_and_exits(self):
+        self.studio.settings = Settings(standby=True, rules=[
+            dict(word="小爱记", mode="both"), dict(word="小爱听", mode="audio"),
+            dict(word="小爱聊", mode="live"), dict(word="小爱录", mode="audio"),
+        ], record=True)
+        head, reply = await self.request("/wake/in", self.connected)
+        self.assertIn(b"200", head)
+        self.assertEqual(await reply.read(), b"both")
+        self.assertTrue(self.queue.empty())
+        self.assertFalse(self.studio.recording or self.studio.lines)
+        await self.request("/audio/out")
+        header, _ = await self.request("/audio/in?mode=both", self.message + self.stop + self.connected)
+        self.assertIn(b"204", header)
+        self.assertTrue(self.studio.voice_stopped)
+        self.assertFalse(self.studio.active or self.studio.problem)
+        self.assertEqual([normalized(row["text"]) for row in self.studio.lines], ["今天阳光很好"])
+        self.assertTrue(self.studio.recording.startswith(self.message))
+        self.assertLessEqual(len(self.studio.recording), len(self.message + self.stop))
+        self.assertEqual(self.queue.get_nowait(), self.message[:640])
 
     @unittest.skipUnless((Path(__file__).parent / "build/kws-arm/runtime/kws-manifest").exists(),
                          "Build the pinned ARM runtime for full integration")

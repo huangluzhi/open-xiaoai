@@ -50,18 +50,14 @@ async def converse(
     instruction: str = "",
     voice: str = "",
 ) -> None:
-    """Forward mic audio and play Gemini's 24 kHz mono PCM16 responses.
-
-    The playback callback should enqueue each chunk promptly or await playback.
-    Input is discarded while the callback runs and until queued playback ends.
-    """
+    """Play the original Gemini blocks and suppress microphone echo during output."""
     loop = asyncio.get_running_loop()
     playback_ends = 0.0
     output_in_progress = False
     config = _config(
         (instruction or "请用简洁、自然的中文回答用户的问题。") +
         "仅在用户明确提出问题时回应。"
-        "小爱同学、开始双子对话、结束双子对话均是设备控制口令，"
+        "小爱停、小爱同学、开始双子对话、结束双子对话均是设备控制口令，"
         "听到这些口令或设备自己的提示音时保持静默，不要问候、确认或道别。"
     )
     if voice:
@@ -114,10 +110,10 @@ async def converse(
             try:
                 completed, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 # A simultaneous microphone EOF and remote close is a local stop.
-                if tasks[0] in completed:
-                    tasks[0].result()
-                else:
-                    tasks[1].result()
+                for task in tasks:
+                    if task in completed:
+                        task.result()
+                        return
             finally:
                 for task in tasks:
                     task.cancel()

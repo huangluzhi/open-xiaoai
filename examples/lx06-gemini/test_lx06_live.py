@@ -8,7 +8,7 @@ import ssl
 import struct
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from lx06_live import AudioBridge, tls_context
 from pair_lx06 import create_pair
@@ -28,6 +28,32 @@ def encode_chunk(data):
 
 
 class WakeCloseTest(unittest.IsolatedAsyncioTestCase):
+    async def test_audio_close_after_timeout_and_cancel(self):
+        for failure in (TimeoutError(), ConnectionResetError(), asyncio.CancelledError()):
+            bridge = AudioBridge(HOST, AsyncMock())
+            bridge.output = Mock()
+            bridge.upstream = AsyncMock(side_effect=failure)
+            reader = asyncio.StreamReader()
+            reader.feed_data(PUT_AUDIO + encode_chunk(bytes(1280)))
+            reader.feed_eof()
+            writer = Mock()
+            writer.get_extra_info.return_value = (HOST, 12345)
+            late = ssl.SSLError("application data after close notify")
+            late.reason = "APPLICATION_DATA_AFTER_CLOSE_NOTIFY"
+            writer.wait_closed = AsyncMock(side_effect=late)
+            if isinstance(failure, asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await bridge.handle(reader, writer)
+            else:
+                await bridge.handle(reader, writer)
+            writer.close.assert_called_once()
+            writer.wait_closed.side_effect = ssl.SSLError("other TLS error")
+            other = asyncio.StreamReader()
+            other.feed_data(PUT_AUDIO)
+            other.feed_eof()
+            with self.assertRaisesRegex(ssl.SSLError, "other TLS error"):
+                await bridge.handle(other, writer)
+
     async def test_early_hit_can_race_last_upload_frame(self):
         studio = Mock()
         studio.standby = AsyncMock(return_value="text")
@@ -131,6 +157,74 @@ class PairedAudioTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(header.startswith(b"HTTP/1.1 100 "))
         self.assertEqual(await self.sessions.get(), "started")
         return output_reader, output_writer, input_reader, input_writer
+
+    async def test_live_reply_survives_two_segment_boundaries(self):
+        from studio import Studio, Settings
+        studio = Studio("fake", folder=self.folder)
+        studio.settings = Settings(standby=True, mode="live")
+        self.bridge.studio = studio
+        self.bridge.run_conversation = studio.run
+
+        async def answer(key, frames, play, **options):
+            self.sessions.put_nowait("started")
+            async for frame in frames:
+                await play(frame[:4])
+
+        async with asyncio.timeout(8):
+            with patch("studio.converse", side_effect=answer) as chat, \
+                    patch("studio.StopDetector") as stop, patch("lx06_live.RENEW_AFTER", .05):
+                stop.return_value.feed.return_value = False
+                out, _, _, mic = await self.begin_audio()
+                for turn in (1, 2):
+                    await asyncio.sleep(.08)
+                    mic.write(encode_chunk(struct.pack("<i", turn << 8) * 320))
+                    self.assertEqual(await out.readexactly(4), struct.pack("<hh", turn, turn))
+                    self.assertEqual(await out.read(), b"")
+                    mic.close()
+                    reply, wake = await self.connect(self.pair)
+                    wake.write(b"PUT /wake/in HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+                    self.assertTrue((await reply.read()).endswith(b"\r\n\r\nlive"))
+                    out, down = await self.connect(self.pair)
+                    down.write(GET_AUDIO)
+                    await out.readuntil(b"\r\n\r\n")
+                    status, mic = await self.connect(self.pair)
+                    mic.write(PUT_AUDIO.replace(b"/audio/in ", b"/audio/in?mode=live "))
+                    await status.readuntil(b"\r\n\r\n")
+                    mic.write(encode_chunk(bytes(1280)))
+                    self.assertEqual(await out.readexactly(4), bytes(4))
+                    self.assertEqual(studio.live_segments, turn + 1)
+                mic.write(b"0\r\n\r\n")
+                self.assertIn(b"204", await status.read())
+                self.assertIsNone(self.bridge.rejoin)
+                chat.assert_awaited_once()
+
+    async def test_cancel_while_waiting_for_renewed_upload(self):
+        from studio import Studio, Settings
+        studio = Studio("fake", folder=self.folder)
+        studio.settings = Settings(standby=True, mode="live")
+        self.bridge.studio = studio
+        self.bridge.run_conversation = studio.run
+
+        async def chat(key, frames, play, **options):
+            self.sessions.put_nowait("started")
+            async for frame in frames:
+                await play(frame[:4])
+
+        with patch("studio.converse", side_effect=chat), patch("studio.StopDetector") as stop, \
+                patch("lx06_live.RENEW_AFTER", 0):
+            stop.return_value.feed.return_value = False
+            async with asyncio.timeout(5):
+                out, _, _, mic = await self.begin_audio()
+                mic.write(encode_chunk(bytes(1280)))
+                self.assertEqual(await out.read(), bytes(4))
+                out, down = await self.connect(self.pair)
+                down.write(GET_AUDIO)
+                await out.readuntil(b"\r\n\r\n")
+                studio.stop()
+                await out.read()
+                self.assertFalse(self.bridge.active)
+                self.assertIsNone(self.bridge.output)
+                self.assertIsNone(self.bridge.rejoin)
 
     async def test_paired_audio_with_multiple_frames_and_sessions(self):
         self.assertEqual(
